@@ -86,6 +86,15 @@ Exile Compass integration, no changes to the import logic itself.
   sudo (open decision); GUI routing is covered headless by
   tests/test_packaging.py and the Tk widgets will first render in the
   friend's Windows exe.
+- T5 addendum (post-close, verified): the user installed tk 8.6.16
+  (sudo pacman -S tk). GUI visual smoke PASSED on this host:
+  `/usr/bin/python3 poe2-import-build.py --gui` opened the window on the
+  Hyprland display, user closed it, clean exit 0, no output/errors.
+  Note: the default PATH python (brew 3.14) lacks _tkinter, so the GUI on
+  this host is launched with /usr/bin/python3. exe delivered to
+  ~/Downloads/PoE2BuildImporter/PoE2BuildImporter.exe (11 406 808 bytes,
+  md5 47ec502a1b21565a6d2d30464936194e), downloaded via gh from the CI
+  artifact.
 - L6 (environment note): this Linux host has no working Tkinter
   (libtk8.6.so missing; brew python lacks _tkinter, system python too).
   GUI code must import tkinter lazily (only on --gui) so the CLI, all tests
