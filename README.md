@@ -40,8 +40,21 @@ poe2-import-build mi-build.build --filter lvl.filter --filter endgame.filter
                    # los dos se instalan; 'endgame' queda seleccionado
 poe2-import-build mi-build.build --no-pob
                    # solo juego: copia el .build (+ filtros) y NO genera XML
+poe2-import-build --gui
+                   # interfaz gráfica sencilla (ver más abajo)
 poe2-import-build --help
 ```
+
+### Interfaz gráfica (`--gui`)
+
+`poe2-import-build --gui` abre una ventana sencilla: elige uno o varios
+`.build`, añade filtros `.filter` si quieres, revisa las carpetas
+autodetectadas y pulsa **Importar**. El log de la consola aparece en la
+propia ventana. La ventana no contiene lógica de importación: lanza
+exactamente el mismo CLI probado (mismas funciones, mismos tests) y muestra
+su salida. Sin PoB en la máquina, la casilla "Sin XML de PoB" viene ya
+marcada. Requiere un Python con Tkinter (el `.exe` de Windows lo incluye;
+en Arch Linux: `sudo pacman -S tk`).
 
 Sin Path of Building en la máquina (o sin sus datos en `--pob-root`), la
 importación **se ajusta sola**: copia el `.build` al BuildPlanner del juego,
@@ -69,6 +82,34 @@ de nivel de ese archivo).
 
 Nota: solo junta en un mismo comando archivos de la MISMA guía; fusionar
 builds de guías distintas mezclaría árboles inconexos.
+
+## Para tu amigo: el `.exe` de Windows
+
+Un `.exe` de Windows no se puede compilar desde Linux; lo genera **GitHub
+Actions** en una máquina virtual Windows (repo privado, gratuito):
+
+1. Sube este repo a tu GitHub y empuja la rama (p. ej.
+   `git push -u origin feature/poe2-import-gui`).
+2. En GitHub → **Actions** → **build-windows-exe** se dispara solo con el push
+   (o usa *Run workflow*).
+3. En ~2-3 min la ejecución termina y publica el artefacto
+   **PoE2BuildImporter-windows**; descárgalo y descomprime: dentro está
+   `PoE2BuildImporter.exe`.
+4. Mándale el `.exe` a tu amigo. Doble clic → se abre la ventana del
+   importador. Es autocontenido (no instala nada).
+
+Notas honestas para la primera vez:
+
+- **SmartScreen / antivirus**: los `.exe` de PyInstaller suelen disparar un
+  aviso la primera vez (falso positivo típico). Tu amigo verá *Windows
+  protegió tu equipo* → *Más información* → *Ejecutar de todas formas*. No
+  hay firma de código; si el aviso le preocupa, es la señal correcta de que
+  solo debe ejecutar binarios que tú le pasas.
+- **Primera importación**: si marca "Sin XML de PoB" (su caso, sin PoB) no
+  necesita internet; con PoB activo, la primera vez descarga la tabla de IDs
+  de pasivas.
+- Si cambias la herramienta más adelante: empuja → Actions → descarga el
+  nuevo artefacto. Mismo enlace siempre.
 
 ## Requisitos y datos
 
