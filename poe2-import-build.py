@@ -772,6 +772,10 @@ def main():
                     help="explicit game folder owning BuildPlanner and the ini")
     ap.add_argument("--tree-version", default=None)
     ap.add_argument("--refresh-data", action="store_true")
+    ap.add_argument("--no-pob", action="store_true",
+                    help="skip the Path of Building XML generation "
+                         "(game-only import; auto-used when no PoB data "
+                         "is found)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -835,6 +839,17 @@ def main():
             else:
                 log("[!] Game: game folder not found for filters; "
                     "use --gamedir or --no-game")
+
+    # ---- 1c. game-only mode: no PoB data -> nothing left to do
+    if args.no_pob:
+        log("[i] PoB: --no-pob set; skipping PoB XML generation "
+            "(.build is in the game; restart PoE2 to see it)")
+        return
+    if not os.path.isdir(os.path.join(args.pob_root, "TreeData")):
+        log(f"[i] PoB: no PoB data found at {args.pob_root}; "
+            "skipping PoB XML generation (.build is in the game; "
+            "restart PoE2 to see it)")
+        return
 
     # ---- 2. shared data (tree, passives table, gems)
     tree_version = args.tree_version or newest_tree_version(args.pob_root)
