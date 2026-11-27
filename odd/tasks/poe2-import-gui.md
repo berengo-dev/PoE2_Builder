@@ -72,6 +72,11 @@ Exile Compass integration, no changes to the import logic itself.
 - T1 commit evidence: a59e93d feat(paths): per-OS game dir detection.
 - T2 commit evidence: 6e8ab6d feat(game-only): --no-pob + auto-skip when
   no PoB data is present.
+- T3 commit evidence: 7c5542c feat(gui): simple cross-platform Tkinter
+  interface behind --gui.
+- T4 commit evidence: f960c91 feat(packaging): PyInstaller spec + GitHub
+  Actions build for the Windows exe; plus f5d8992 chore(tests) versioning
+  the pre-existing suites.
 - L6 (environment note): this Linux host has no working Tkinter
   (libtk8.6.so missing; brew python lacks _tkinter, system python too).
   GUI code must import tkinter lazily (only on --gui) so the CLI, all tests
