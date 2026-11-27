@@ -51,6 +51,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import urllib.request
 import xml.dom.minidom as minidom
 from typing import NoReturn
@@ -756,7 +757,9 @@ def variant_steps_notes(v):
 def main():
     global GEMS_KEY, GEMS_GAMEID
     ap = argparse.ArgumentParser(description=DESCRIPTION)
-    ap.add_argument("build_files", nargs="+")
+    ap.add_argument("build_files", nargs="*")
+    ap.add_argument("--gui", action="store_true",
+                    help="launch the simple graphical interface")
     ap.add_argument("--pob-root", default=os.path.expanduser(
         "~/.local/share/RustyPathOfBuilding2"))
     ap.add_argument("--out-dir", default=None)
@@ -778,6 +781,12 @@ def main():
                          "is found)")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
+
+    if args.gui:
+        gui_main()
+        return
+    if not args.build_files:
+        ap.error("the following arguments are required: build_files")
 
     paths = [os.path.abspath(os.path.expanduser(f)) for f in args.build_files]
     for p in paths:
@@ -1101,6 +1110,235 @@ def main():
     log(f"[i] Specs: {specs_desc}")
     log("[i] Tip: abre la build en PoB y usa Import/Export -> Copy code "
         "para Exile Compass.")
+
+
+# ---------------------------------------------------------------- gui (--gui)
+
+POB_ROOT_DEFAULT = os.path.expanduser("~/.local/share/RustyPathOfBuilding2")
+
+
+def gui_build_command(state):
+    """Pure: GUI state dict -> CLI argv (program name excluded)."""
+    argv = [str(p) for p in state.get("builds", [])]
+    for f in state.get("filters", []):
+        argv += ["--filter", str(f)]
+    if state.get("no_game"):
+        argv.append("--no-game")
+    if state.get("no_pob"):
+        argv.append("--no-pob")
+    if state.get("no_filter_select"):
+        argv.append("--no-filter-select")
+    if state.get("gamedir"):
+        argv += ["--gamedir", str(state["gamedir"])]
+    if state.get("buildplanner"):
+        argv += ["--buildplanner", str(state["buildplanner"])]
+    if state.get("pob_root"):
+        argv += ["--pob-root", str(state["pob_root"])]
+    if state.get("out_dir"):
+        argv += ["--out-dir", str(state["out_dir"])]
+    return argv
+
+
+def gui_validate_state(state):
+    """Pure: [] when the state is ready to import, else human errors."""
+    errs = []
+    if not state.get("builds"):
+        errs.append("elige al menos un archivo .build")
+    for b in state.get("builds", []):
+        if not os.path.isfile(b):
+            errs.append(f"no existe: {b}")
+    for f in state.get("filters", []):
+        if not os.path.isfile(f):
+            errs.append(f"filtro no encontrado: {f}")
+    return errs
+
+
+class _GuiApp:
+    """Thin Tkinter wrapper: collects state, then runs the tested CLI
+    as a subprocess and streams its log. No import logic lives here."""
+
+    def __init__(self, root):
+        self.root = root
+        self.builds = []
+        self.filters = []
+        root.title("PoE2 Build Importer")
+        root.minsize(700, 520)
+
+        top = ttk.Frame(root, padding=8)
+        top.pack(fill="both", expand=True)
+
+        bld = ttk.Labelframe(top, text="Builds (.build)", padding=6)
+        bld.pack(fill="x")
+        self.lb_builds = tk.Listbox(bld, height=4, selectmode="extended")
+        self.lb_builds.pack(side="left", fill="x", expand=True)
+        bb = ttk.Frame(bld)
+        bb.pack(side="left", padx=6)
+        ttk.Button(bb, text="Anadir builds...",
+                   command=self.add_builds).pack(fill="x")
+        ttk.Button(bb, text="Quitar",
+                   command=self.rm_build).pack(fill="x", pady=4)
+
+        flt = ttk.Labelframe(top, text="Filtro de objetos (opcional)",
+                             padding=6)
+        flt.pack(fill="x", pady=6)
+        self.lb_filters = tk.Listbox(flt, height=3, selectmode="extended")
+        self.lb_filters.pack(side="left", fill="x", expand=True)
+        fb = ttk.Frame(flt)
+        fb.pack(side="left", padx=6)
+        ttk.Button(fb, text="Anadir filtros...",
+                   command=self.add_filters).pack(fill="x")
+        ttk.Button(fb, text="Quitar",
+                   command=self.rm_filter).pack(fill="x", pady=4)
+        self.var_noselect = tk.BooleanVar(value=False)
+        ttk.Checkbutton(
+            flt, text="Copiar filtros pero no tocar el ini del juego",
+            variable=self.var_noselect).pack(fill="x")
+
+        dirs = ttk.Labelframe(top, text="Carpetas", padding=6)
+        dirs.pack(fill="x")
+        gd = detect_game_dir() or ""
+        self.ent_game = self._dir_row(dirs, "Carpeta del juego:", gd)
+        pob = POB_ROOT_DEFAULT if os.path.isdir(
+            os.path.join(POB_ROOT_DEFAULT, "TreeData")) else ""
+        self.ent_pob = self._dir_row(dirs, "PoB (opcional):", pob)
+        self.ent_out = self._dir_row(
+            dirs, "XML de PoB en... (opcional):", "")
+
+        opts = ttk.Frame(top)
+        opts.pack(fill="x", pady=6)
+        self.var_nogame = tk.BooleanVar(value=False)
+        ttk.Checkbutton(opts, text="No tocar el juego",
+                         variable=self.var_nogame).pack(side="left")
+        self.var_nopob = tk.BooleanVar(
+            value=not os.path.isdir(
+                os.path.join(POB_ROOT_DEFAULT, "TreeData")))
+        ttk.Checkbutton(opts, text="Sin XML de PoB",
+                        variable=self.var_nopob).pack(side="left", padx=8)
+        self.lbl_status = ttk.Label(opts, text="")
+        self.lbl_status.pack(side="right", padx=8)
+        self.btn_run = ttk.Button(opts, text="Importar",
+                                  command=self.run_import)
+        self.btn_run.pack(side="right")
+
+        self.txt_log = scrolledtext.ScrolledText(top, height=12,
+                                                 state="disabled")
+        self.txt_log.pack(fill="both", expand=True)
+        if gd:
+            self.log_line(f"[gui] juego detectado: {gd}")
+        else:
+            self.log_line("[gui] juego no detectado; elige la carpeta "
+                          "del juego con '...' si quieres copiar al juego")
+
+    def _dir_row(self, parent, label, value):
+        row = ttk.Frame(parent)
+        row.pack(fill="x", pady=2)
+        ttk.Label(row, text=label, width=26).pack(side="left")
+        var = tk.StringVar(value=value)
+        ttk.Entry(row, textvariable=var).pack(side="left",
+                                              fill="x", expand=True)
+        ttk.Button(row, text="...", width=3,
+                   command=lambda: self._browse(var)).pack(side="left")
+        return var
+
+    def _browse(self, var):
+        d = filedialog.askdirectory()
+        if d:
+            var.set(d)
+
+    def add_builds(self):
+        fs = filedialog.askopenfilenames(
+            filetypes=[("Build planner (.build)", "*.build"),
+                       ("Todo", "*")])
+        for f in fs:
+            if f not in self.builds:
+                self.builds.append(f)
+        self._refresh(self.lb_builds, self.builds)
+
+    def rm_build(self):
+        self._remove_selected(self.lb_builds, self.builds)
+
+    def add_filters(self):
+        fs = filedialog.askopenfilenames(
+            filetypes=[("Loot filter (.filter)", "*.filter"),
+                       ("Todo", "*")])
+        for f in fs:
+            if f not in self.filters:
+                self.filters.append(f)
+        self._refresh(self.lb_filters, self.filters)
+
+    def rm_filter(self):
+        self._remove_selected(self.lb_filters, self.filters)
+
+    @staticmethod
+    def _refresh(lb, items):
+        lb.delete(0, "end")
+        for it in items:
+            lb.insert("end", it)
+
+    @staticmethod
+    def _remove_selected(lb, items):
+        for i in sorted(lb.curselection(), reverse=True):
+            del items[i]
+        _GuiApp._refresh(lb, items)
+
+    def state(self):
+        return dict(builds=list(self.builds), filters=list(self.filters),
+                    no_game=self.var_nogame.get(),
+                    no_pob=self.var_nopob.get(),
+                    no_filter_select=self.var_noselect.get(),
+                    gamedir=self.ent_game.get().strip() or None,
+                    buildplanner=None,
+                    pob_root=self.ent_pob.get().strip() or None,
+                    out_dir=self.ent_out.get().strip() or None)
+
+    def log_line(self, line):
+        self.txt_log.configure(state="normal")
+        self.txt_log.insert("end", line.rstrip("\n") + "\n")
+        self.txt_log.see("end")
+        self.txt_log.configure(state="disabled")
+
+    def run_import(self):
+        st = self.state()
+        errs = gui_validate_state(st)
+        if errs:
+            messagebox.showerror("PoE2 Build Importer", "\n".join(errs))
+            return
+        argv = gui_build_command(st)
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable] + argv
+        else:
+            cmd = [sys.executable, os.path.abspath(__file__)] + argv
+        self.btn_run.configure(state="disabled")
+        self.lbl_status.configure(text="Importando...")
+        threading.Thread(target=self._worker, args=(cmd,),
+                         daemon=True).start()
+
+    def _worker(self, cmd):
+        env = dict(os.environ, PYTHONUNBUFFERED="1")
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True,
+                                bufsize=1, env=env)
+        for line in proc.stdout or []:
+            self.root.after(0, lambda l=line: self.log_line(l))
+        rc = proc.wait()
+        self.root.after(0, lambda: self._done(rc))
+
+    def _done(self, rc):
+        self.btn_run.configure(state="normal")
+        self.lbl_status.configure(text=f"Terminado (exit {rc})")
+
+
+def gui_main():
+    global tk, ttk, filedialog, messagebox, scrolledtext
+    try:
+        import tkinter as tk
+        from tkinter import filedialog, messagebox, scrolledtext, ttk
+    except ImportError as e:
+        fail("Tkinter is not available in this Python; use the command "
+             f"line instead (error: {e})")
+    root = tk.Tk()
+    _GuiApp(root)
+    root.mainloop()
 
 
 if __name__ == "__main__":
