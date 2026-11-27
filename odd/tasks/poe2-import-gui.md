@@ -77,6 +77,15 @@ Exile Compass integration, no changes to the import logic itself.
 - T4 commit evidence: f960c91 feat(packaging): PyInstaller spec + GitHub
   Actions build for the Windows exe; plus f5d8992 chore(tests) versioning
   the pre-existing suites.
+- T5 close (verified): 6 suites run locally, 5 GREEN; test_filter's only
+  failing check is the ini "last wins" with PoE2 open (the designed guard,
+  environmental). CI run 46037967124 (build-windows-exe) SUCCESS on
+  windows-latest; artifact PoE2BuildImporter-windows = 11 140 307 bytes,
+  downloadable from the repo's Actions tab. GUI visual smoke NOT run on
+  this host: Tk is missing (libtk8.6.so) and installing it needs the user's
+  sudo (open decision); GUI routing is covered headless by
+  tests/test_packaging.py and the Tk widgets will first render in the
+  friend's Windows exe.
 - L6 (environment note): this Linux host has no working Tkinter
   (libtk8.6.so missing; brew python lacks _tkinter, system python too).
   GUI code must import tkinter lazily (only on --gui) so the CLI, all tests
