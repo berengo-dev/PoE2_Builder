@@ -1,0 +1,1092 @@
+#!/usr/bin/env python3
+"""poe2-import-build: import GGG/MaxRoll PoE2 .build files into your local setup.
+
+Pipeline for one or more .build files:
+  1. Copy each one into the PoE2 BuildPlanner folder (Steam/Proton prefix) so
+     the in-game Build Planner shows it after a client restart.
+  2. Convert them into Path of Building 2 XML build(s) with:
+       - one cumulative tree Spec per level stage (from level_interval),
+       - auto-detected pathing bridge nodes (BFS over the PoB tree),
+       - SkillSets with the guide's gems + supports,
+       - a Notes cheat sheet: skills+supports per stage, allocation steps,
+         the guide description and any auto-bridged nodes.
+  3. Write the XML into the Rusty Path of Building 2 Builds folder.
+
+Single file  -> one PoB build (Specs/SkillSets per level stage of the file).
+Multi file   -> one MERGED PoB build: each file becomes one variant ordered
+                by level (Spec titles and SkillSets carry the variant name).
+                Use this for MaxRoll guides that export one .build per variant.
+
+Usage:
+  poe2-import-build <file.build> [more.build ...] [options]
+
+Options:
+  --pob-root DIR     RustyPathOfBuilding2 data root
+                    (default: ~/.local/share/RustyPathOfBuilding2)
+  --out-dir DIR      Where to write the PoB XML
+                    (default: <pob-root>/userdata/Path of Building (PoE2)/Builds)
+  --no-game          Skip copying into the game BuildPlanner folder
+  --buildplanner DIR Explicit BuildPlanner folder (else auto-detected)
+  --filter FILE      Item filter (.filter) to install into the game folder
+                    (repeatable; each one is copied next to BuildPlanner,
+                    and the LAST one is auto-selected in the game config)
+  --no-filter-select  Copy filters but leave the game config ini untouched
+  --gamedir DIR      Explicit game folder that owns BuildPlanner + the ini
+                    (else auto-detected)
+  --tree-version V   PoB tree version to use (default: newest in TreeData/)
+  --refresh-data     Re-download the GGG PassiveSkills id table cache
+  --dry-run          Do everything except writing files
+
+Data cache: <script dir>/data/passives_default.json (GGG PassiveSkills id ->
+skill number) is downloaded on first use from the chesler410/poe2-build-forge
+repo and refreshed with --refresh-data or automatically when older than 14 days.
+"""
+
+import argparse
+import datetime
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.request
+import xml.dom.minidom as minidom
+from typing import NoReturn
+
+SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
+DATA_DIR = os.path.join(SCRIPT_DIR, "data")
+PASSIVES_URL = ("https://raw.githubusercontent.com/chesler410/poe2-build-forge/"
+                "main/packages/core/data/pruned/passives_default.json")
+PASSIVES_FILE = os.path.join(DATA_DIR, "passives_default.json")
+DATA_MAX_AGE_DAYS = 14
+
+DESCRIPTION = ("Import GGG/MaxRoll PoE2 .build files "
+               "(in-game planner + PoB2 XML; multi-file = merged by level).")
+
+
+def log(msg):
+    print(msg, file=sys.stderr)
+
+
+def fail(msg) -> NoReturn:
+    sys.exit(f"[!] {msg}")
+
+
+def strip_markup(text):
+    """Clean GGG build-planner inline markup (<s>{- ...}, <rgb(...)>{X}, tags)."""
+    if not text:
+        return ""
+    t = re.sub(r"<rgb\([^)]*\)>", "", text)
+    t = re.sub(r"<[a-z()0-9 ,]+>", "", t)
+    t = t.replace("{", "").replace("}", "")
+    t = re.sub(r"^\s*-(?!-)\s*", "  * ", t, flags=re.M)
+    return t.strip()
+
+
+def xml_escape(s):
+    return (s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+             .replace('"', "&quot;"))
+
+
+def norm_interval(interval):
+    """Normalize a .build level_interval to a [lo, hi] list."""
+    if isinstance(interval, int):
+        return [interval, 100]
+    if len(interval) == 1:
+        return [interval[0], 100]
+    return list(interval)
+
+
+# ---------------------------------------------------------------- data cache
+
+def load_passives_data(refresh=False):
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+    except OSError as e:
+        fail(f"Cannot create data dir {DATA_DIR}: {e}")
+    if not refresh and os.path.exists(PASSIVES_FILE):
+        try:
+            mtime = os.path.getmtime(PASSIVES_FILE)
+        except OSError as e:
+            fail(f"Cannot stat cached passives table ({e}): try --refresh-data")
+        age_days = (datetime.datetime.now()
+                    - datetime.datetime.fromtimestamp(mtime)).days
+        if age_days <= DATA_MAX_AGE_DAYS:
+            try:
+                with open(PASSIVES_FILE) as fh:
+                    return json.load(fh)
+            except (OSError, json.JSONDecodeError) as e:
+                fail(f"Cannot read cached passives table ({e}): "
+                     f"try --refresh-data")
+        else:
+            log("[i] Passive id table cache is stale, refreshing...")
+    log("[i] Downloading PassiveSkills id table from poe2-build-forge...")
+    try:
+        urllib.request.urlretrieve(PASSIVES_URL, PASSIVES_FILE)
+        with open(PASSIVES_FILE) as fh:
+            return json.load(fh)
+    except (OSError, json.JSONDecodeError) as e:
+        fail(f"Could not download/parse passives table: {e}")
+
+
+# ---------------------------------------------------------------- locations
+
+WIN_GAME_EXES = ("pathofexilesteam.exe", "pathofexile_x64steam.exe",
+                 "pathofexile.exe", "pathofexile_x64.exe")
+
+
+def windows_game_candidates(user_profile):
+    """Candidate 'My Games/Path of Exile 2' folders for a Windows profile.
+
+    The Windows client (Steam or standalone) writes BuildPlanner and the
+    config ini directly into the user's Documents; OneDrive can redirect
+    Documents, so both variants are tried, in priority order.
+    """
+    base = os.path.join("My Games", "Path of Exile 2")
+    return [
+        os.path.join(user_profile, "Documents", base),
+        os.path.join(user_profile, "OneDrive", "Documents", base),
+    ]
+
+
+def linux_game_dirs(steamapps_dirs):
+    """Game dirs found in Proton compatdata prefixes of the given Steam
+    libraries (Linux: the game writes inside the Wine/Proton prefix)."""
+    out = []
+    for sdir in steamapps_dirs:
+        pat = os.path.join(sdir, "compatdata", "*", "pfx", "drive_c",
+                           "users", "*", "Documents", "My Games",
+                           "Path of Exile 2")
+        out += sorted(glob.glob(pat))
+    return out
+
+
+def detect_game_dir():
+    """Auto-detected folder owning BuildPlanner, .filters and the ini.
+
+    Windows: the user's Documents/OneDrive Documents. Linux: every Steam
+    library from libraryfolders.vdf plus common fallbacks.
+    """
+    if sys.platform.startswith("win"):
+        profile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+        for c in windows_game_candidates(profile):
+            if os.path.isdir(c):
+                return c
+        return None
+    steamapps_dirs = []
+    vdf = os.path.expanduser("~/.steam/steam/steamapps/libraryfolders.vdf")
+    try:
+        with open(vdf) as fh:
+            libs = re.findall(r'"path"\s+"([^"]+)"', fh.read())
+        steamapps_dirs += [os.path.join(lib, "steamapps") for lib in libs]
+    except OSError:
+        pass
+    steamapps_dirs += [
+        os.path.expanduser("~/.steam/steam/steamapps"),
+        "/home/SteamLibrary/steamapps",
+    ]
+    for d in linux_game_dirs(steamapps_dirs):
+        return d
+    return None
+
+
+def buildplanner_for(game_dir):
+    """BuildPlanner folder inside a game dir (None-safe)."""
+    return os.path.join(game_dir, "BuildPlanner") if game_dir else None
+
+
+def find_buildplanner():
+    """Auto-detected BuildPlanner folder, or None if the game is not found."""
+    return buildplanner_for(detect_game_dir())
+
+
+# ---------------------------------------------------------------- item filter
+
+INI_NAME = "poe2_production_Config.ini"
+
+
+def find_gamedir(buildplanner_arg):
+    """Folder that owns BuildPlanner, the .filter files and the config ini."""
+    if buildplanner_arg:
+        return os.path.dirname(os.path.abspath(buildplanner_arg))
+    return detect_game_dir()
+
+
+def windows_game_running(tasklist_output):
+    """Parse `tasklist /NH` output; True if a PoE2 image name is listed."""
+    for line in tasklist_output.splitlines():
+        img = line.strip().lower()
+        if any(img.startswith(e) for e in WIN_GAME_EXES):
+            return True
+    return False
+
+
+def game_running():
+    """True if a Path of Exile 2 process looks alive.
+
+    Linux/Proton exe names contain the compact 'PathOfExile' token on
+    purpose: log watchers and file managers spell the game 'Path of Exile'
+    with spaces and must not trigger a false positive that would skip the
+    ini selection. Windows checks the real exe image names via tasklist.
+    """
+    if sys.platform.startswith("win"):
+        try:
+            r = subprocess.run(["tasklist", "/NH"],
+                               capture_output=True, text=True)
+            return windows_game_running(r.stdout or "")
+        except OSError:
+            return False
+    try:
+        r = subprocess.run(["pgrep", "-i", "-f", "PathOfExile"],
+                           capture_output=True, text=True)
+        return bool(r.stdout.strip())
+    except OSError:
+        return False
+
+
+def select_filter_in_ini(gamedir, filter_name, dry_run):
+    """Write item_filter=<name> into the game config ini.
+
+    The ini is read at launch and rewritten at exit, so the edit is skipped
+    when the game is running (it would be silently overwritten).
+    """
+    ini_path = os.path.join(gamedir, INI_NAME)
+    if game_running():
+        log("[!] Game: PoE2 seems to be running; ini NOT touched (the game "
+            "rewrites it on exit). Select the filter once in "
+            "Options -> Game -> Item Filter.")
+        return
+    try:
+        with open(ini_path) as fh:
+            lines = fh.readlines()
+    except OSError as e:
+        log(f"[!] Game: cannot read {ini_path} ({e}); "
+            f"select '{filter_name}' in Options -> Game -> Item Filter.")
+        return
+    new_line = f"item_filter={filter_name}\n"
+    out, seen = [], False
+    for line in lines:
+        if re.match(r"^item_filter=", line):
+            out.append(new_line)
+            seen = True
+        else:
+            out.append(line)
+    if not seen:
+        if out and not out[-1].endswith("\n"):
+            out[-1] += "\n"
+        out.append(new_line)
+    if dry_run:
+        log(f"[=] Game: would select item_filter={filter_name} in {ini_path}")
+        return
+    try:
+        with open(ini_path, "w") as fh:
+            fh.writelines(out)
+    except OSError as e:
+        fail(f"Cannot write {ini_path}: {e}")
+    log(f"[+] Game: item_filter={filter_name} selected in the config ini "
+        f"(verify in Options -> Game -> Item Filter if it looks inactive)")
+
+
+def install_filters(filters, gamedir, dry_run, select):
+    """Copy .filter files into the game folder and optionally select one.
+
+    Returns the list of installed filter names (filename stems)."""
+    names = []
+    for p in filters:
+        if not p.endswith(".filter"):
+            fail(f"Item filter must be a .filter file (the game only lists "
+                f"those): {p}")
+        dst = os.path.join(gamedir, os.path.basename(p))
+        try:
+            same = False
+            if os.path.exists(dst):
+                with open(dst, "rb") as a, open(p, "rb") as b:
+                    same = a.read() == b.read()
+            if same:
+                log(f"[=] Game: filter already installed ({dst})")
+            else:
+                if not dry_run:
+                    shutil.copy2(p, dst)
+                log(f"[+] Game: filter installed at {dst}")
+        except OSError as e:
+            fail(f"Cannot copy filter into game folder: {e}")
+        names.append(os.path.basename(p)[:-len(".filter")])
+    if select and names:
+        select_filter_in_ini(gamedir, names[-1], dry_run)
+    return names
+
+
+def newest_tree_version(pob_root):
+    tdata = os.path.join(pob_root, "TreeData")
+    try:
+        versions = [d for d in os.listdir(tdata)
+                    if re.match(r"^\d+_\d+$", d)
+                    and os.path.isdir(os.path.join(tdata, d))]
+    except OSError as e:
+        fail(f"Cannot list TreeData at {tdata}: {e}")
+    if not versions:
+        fail(f"No tree version dirs in {tdata}")
+    return sorted(versions, key=lambda v: tuple(map(int, v.split("_"))))[-1]
+
+
+# ---------------------------------------------------------------- Gems.lua
+
+def parse_gems(pob_root):
+    """Parse PoB2's Data/Gems.lua -> ({key: entry}, {gameId: entry})."""
+    path = os.path.join(pob_root, "Data", "Gems.lua")
+    try:
+        with open(path) as fh:
+            src = fh.read()
+    except OSError as e:
+        fail(f"Cannot read {path}: {e}")
+    by_key, by_gameid = {}, {}
+    for m in re.finditer(r'\n\t\["([^"]+)"\] = \{\n(.*?)\n\t\},', src, re.S):
+        key, body = m.group(1), m.group(2)
+
+        def g(pat, body=body):
+            r = re.search(pat, body)
+            return r.group(1) if r else ""
+        entry = dict(key=key, gameId=g(r'gameId = "([^"]+)"') or key,
+                     name=g(r'\bname = "([^"]+)"') or key.split("/")[-1],
+                     variant=g(r'variantId = "([^"]+)"'),
+                     granted=g(r'grantedEffectId = "([^"]+)"'))
+        by_key[key] = entry
+        if entry["gameId"]:
+            by_gameid[entry["gameId"]] = entry
+    return by_key, by_gameid
+
+
+# ---------------------------------------------------------------- variants
+
+class Variant:
+    """One .build file: its stages, skills and metadata."""
+
+    def __init__(self, build, path):
+        self.build = build
+        self.path = path
+        self.name = build.get("name") or os.path.basename(path).rsplit(".", 1)[0]
+        # "Guide Name - Variant" -> variant label, else file base name
+        if " - " in self.name:
+            self.label = self.name.rsplit(" - ", 1)[1]
+        else:
+            self.label = os.path.basename(path).rsplit(".", 1)[0]
+        self.steps = []
+        self.stages = []          # [{lo, hi, nodes}]
+        self.bridged = []
+        self.unmapped = []
+        self.skills = []          # [{lo, hi, gid, name, sups, text}]
+        self.gem_intervals = []
+        self.gear = []            # [{inv, x, lo, hi, unique, text}]
+
+
+def build_adjacency(pnodes):
+    """Undirected adjacency between tree nodes, from `connections`.
+
+    PoB tree.json can contain dangling connections: an edge whose target id
+    is not present in `nodes` (e.g. 0_5: node 44683 "SIX" -> 5162, where
+    5162 does not exist). Such edges are dropped, otherwise the auto-bridge
+    BFS would hit non-existent nodes and crash with KeyError.
+    """
+    adj = {}
+    for nid, n in pnodes.items():
+        for c in n.get("connections", []):
+            cid = int(c) if not isinstance(c, dict) else int(c["id"])
+            if cid not in pnodes:
+                continue  # dangling edge: target is not a node in this tree
+            adj.setdefault(nid, set()).add(cid)
+            adj.setdefault(cid, set()).add(nid)
+    return adj
+
+
+def load_variant(path, pnodes, id2skill, skill2nodes, adj, is_asc):
+    try:
+        with open(path) as fh:
+            build = json.load(fh)
+    except (OSError, json.JSONDecodeError) as e:
+        fail(f"Invalid .build file {path}: {e}")
+    v = Variant(build, path)
+
+    # passives -> ordered steps
+    for idx, p in enumerate(build.get("passives", [])):
+        pid = p["id"] if isinstance(p, dict) else p
+        interval = norm_interval(p.get("level_interval", [1, 100])
+                                 if isinstance(p, dict) else [1, 100])
+        text = (p.get("additional_text", "") if isinstance(p, dict) else "")
+        m = re.search(r"Allocation Step #(\d+)", text)
+        skills = id2skill.get(pid, [])
+        node = skill2nodes.get(skills[0], [None])[0] if skills else None
+        if node is None:
+            v.unmapped.append(pid)
+            continue
+        v.steps.append(dict(order=int(m.group(1)) if m else idx,
+                            pid=pid, node=node, interval=interval,
+                            name=pnodes[node].get("name", pid)))
+    v.steps.sort(key=lambda s: s["order"])
+
+    # stages: level phases from interval boundaries. A phase's node set is
+    # every passive whose level_interval covers the phase, so respec steps
+    # (intervals that expire) drop out of later phases instead of piling up.
+    intervals = sorted({tuple(s["interval"]) for s in v.steps})
+    if intervals:
+        bounds = sorted({iv[0] for iv in intervals}
+                        | {iv[1] + 1 for iv in intervals if iv[1] < 100})
+        for i, lo in enumerate(bounds):
+            hi = bounds[i + 1] - 1 if i + 1 < len(bounds) else 100
+            seen_ids, nodes = set(), []
+            for s in v.steps:
+                if (s["interval"][0] <= lo <= s["interval"][1]
+                        and s["node"] not in seen_ids):
+                    seen_ids.add(s["node"])
+                    nodes.append(s["node"])
+            if nodes:
+                v.stages.append(dict(lo=lo, hi=hi, nodes=nodes))
+
+    # auto-bridge disconnected main-tree nodes (BFS)
+    for st in v.stages:
+        nodeset = set(st["nodes"])
+        if not nodeset:
+            continue
+        seen = {next(iter(nodeset))}
+        frontier = list(seen)
+        while frontier:
+            x = frontier.pop()
+            for y in adj.get(x, ()):
+                if y in nodeset and y not in seen:
+                    seen.add(y)
+                    frontier.append(y)
+        for n in sorted(nodeset - seen):
+            if is_asc(n):
+                continue  # ascendancy region is naturally separate
+            prev, q, visited, found = {}, [n], {n}, None
+            while q and found is None:
+                x = q.pop(0)
+                for y in adj.get(x, ()):
+                    if y in seen:
+                        found = x
+                        break
+                    if y not in visited and not is_asc(y):
+                        visited.add(y)
+                        prev[y] = x
+                        q.append(y)
+            if found is None:
+                log(f"[!] {v.label}: node {n} ({pnodes[n]['name']}) "
+                    f"unreachable in tree data")
+                continue
+            path_b, cur = [], found
+            while cur is not None and cur != n:
+                path_b.append(cur)
+                cur = prev.get(cur)
+            for b in reversed(path_b):
+                if b not in st["nodes"]:
+                    st["nodes"].append(b)
+                    v.bridged.append((b, pnodes[b].get("name", str(b))))
+    for b, nm in v.bridged:
+        log(f"[+] {v.label}: auto-bridged pathing node {b} ({nm})")
+
+    # skills / gems
+    for sk in build.get("skills", []):
+        gid = sk["id"] if isinstance(sk, dict) else sk
+        interval = norm_interval(sk.get("level_interval", [1, 100])
+                                 if isinstance(sk, dict) else [1, 100])
+        e = GEMS_LOOKUP(gid)
+        v.skills.append(dict(
+            lo=interval[0], hi=interval[1], gid=gid,
+            name=(e or {}).get("name") or gid.split("/")[-1],
+            sups=[(s["id"] if isinstance(s, dict) else s)
+                  for s in (sk.get("support_skills", []) if isinstance(sk, dict)
+                            else [])],
+            text=strip_markup(sk.get("additional_text", ""))
+            if isinstance(sk, dict) else ""))
+    v.gem_intervals = sorted({(s["lo"], s["hi"]) for s in v.skills})
+
+    # equipment hints: one entry per inventory slot (the build's gear plan)
+    for slot in build.get("inventory_slots", []):
+        if not isinstance(slot, dict):
+            continue
+        iv = norm_interval(slot.get("level_interval") or [1, 100])
+        v.gear.append(dict(
+            inv=str(slot.get("inventory_id") or "?"),
+            x=slot.get("slot_x", 0),
+            lo=iv[0], hi=iv[1],
+            unique=(slot.get("unique_name") or "").strip(),
+            text=strip_markup(slot.get("additional_text", ""))))
+    return v
+
+
+GEMS_KEY = {}
+GEMS_GAMEID = {}
+NO_ASC = dict(asc_internal=None, class_id=None, asc_class_id=None,
+               class_name=None, asc_name=None)
+
+
+def GEMS_LOOKUP(gid):
+    return GEMS_KEY.get(gid) or GEMS_GAMEID.get(gid)
+
+
+# ---------------------------------------------------------------- XML pieces
+
+def gem_xml(gid, level, gem_failures):
+    e = GEMS_LOOKUP(gid)
+    if not e or not e["granted"]:
+        gem_failures.append(gid)
+        return None
+    return (f'\t\t\t\t<Gem enableGlobal1="true" enabled="true" '
+            f'enableGlobal2="true" corrupted="false" gemId="{e["gameId"]}" '
+            f'variantId="{e["variant"]}" count="1" corruptLevel="0" '
+            f'statSetIndex="nil" nameSpec="{xml_escape(e["name"])}" '
+            f'statSetIndexCalcs="nil" skillId="{e["granted"]}" '
+            f'quality="0" level="{level}"/>')
+
+
+def variant_skillset_xml(setid, v, gem_failures):
+    """One SkillSet for a whole variant (merged mode)."""
+    lo = min([s["lo"] for s in v.skills], default=1)
+    title = f"{v.label} · Nivel {lo}+"
+    out = [f'\t\t<SkillSet id="{setid}" title="{xml_escape(title)}">']
+    n = 0
+    for s in v.skills:
+        n += 1
+        lvl = max(1, min(20, s["lo"] + 5))
+        label = f"Nivel {s['lo']}-{s['hi']} |  {s['name']}"
+        if s["text"]:
+            label += f" - {s['text'][:70]}"
+        out.append(f'\t\t\t<Skill mainActiveSkill="1" mainActiveSkillCalcs="1" '
+                   f'label="{xml_escape(label)}" enabled="true" '
+                   f'includeInFullDPS="false">')
+        g = gem_xml(s["gid"], lvl, gem_failures)
+        if g:
+            out.append(g)
+        for sup in s["sups"]:
+            g = gem_xml(sup, lvl, gem_failures)
+            if g:
+                out.append(g)
+        out.append("\t\t\t</Skill>")
+    out.append("\t\t</SkillSet>")
+    return "\n".join(out) if n else ""
+
+
+def stage_skillset_xml(setid, lo, hi, v, gem_failures):
+    """One SkillSet for one gem-level interval of a variant (single mode)."""
+    title = f"Nivel {lo}-{hi}"
+    out = [f'\t\t<SkillSet id="{setid}" title="{title}">']
+    n = 0
+    for s in v.skills:
+        if (s["lo"], s["hi"]) != (lo, hi):
+            continue
+        n += 1
+        lvl = max(1, min(20, s["lo"] + 5))
+        label = f"{title} |  {s['name']}"
+        if s["text"]:
+            label += f" - {s['text'][:70]}"
+        out.append(f'\t\t\t<Skill mainActiveSkill="1" mainActiveSkillCalcs="1" '
+                   f'label="{xml_escape(label)}" enabled="true" '
+                   f'includeInFullDPS="false">')
+        g = gem_xml(s["gid"], lvl, gem_failures)
+        if g:
+            out.append(g)
+        for sup in s["sups"]:
+            g = gem_xml(sup, lvl, gem_failures)
+            if g:
+                out.append(g)
+        out.append("\t\t\t</Skill>")
+    out.append("\t\t</SkillSet>")
+    return "\n".join(out) if n else ""
+
+
+def spec_xml(v, st, asc, merged, tree_version):
+    asc_attrs = ""
+    if asc["class_id"] is not None:
+        asc_attrs = (f'ascendancyInternalId="{asc["asc_internal"]}" '
+                     f'secondaryAscendClassId="nil" '
+                     f'classId="{asc["class_id"]}" classInternalId="{asc["class_id"]}" '
+                     f'ascendClassId="{asc["asc_class_id"]}"')
+    title = f"Nivel {st['lo']}-{st['hi']}"
+    if merged:
+        title = f"{v.label} · Nivel {st['lo']}-{st['hi']}"
+    return (f'\t\t<Spec title="{xml_escape(title)}" {asc_attrs} '
+            f'nodes="{",".join(str(n) for n in st["nodes"])}" '
+            f'masteryEffects="" treeVersion="{tree_version}"></Spec>')
+
+
+# ---------------------------------------------------------------- equipment
+
+SLOT_LABEL = {
+    "Weapon1": "Arma 1",
+    "Weapon2": "Arma 2 (swap)",
+    "Offhand1": "Mano secundaria 1",
+    "Offhand2": "Mano secundaria 2 (swap)",
+    "Helm1": "Casco",
+    "BodyArmour1": "Cuerpo",
+    "Gloves1": "Guantes",
+    "Boots1": "Botas",
+    "Amulet1": "Amuleto",
+    "Ring1": "Anillo 1",
+    "Ring2": "Anillo 2",
+    "Belt1": "Cinturon",
+    "Trinket1": "Charm",
+    "Flask1": "Frasco",
+}
+
+
+def parse_gear_text(text):
+    """Split an inventory slot's additional_text into base type + stat buckets.
+
+    Authors write a "Stat Priority" header followed by "Required:" and
+    "Optional:" lists; uniques list their own mods with no marker at all
+    (bucket "plain"). Returns (base, buckets).
+    """
+    base = ""
+    buckets = {"required": [], "optional": [], "plain": []}
+    section = "plain"
+    for raw in (text or "").split("\n"):
+        line = raw.strip()
+        if not line or not set(line) - set("- "):
+            continue                      # blank line or "-----" separator
+        low = line.lower()
+        if low.startswith("stat priority"):
+            continue
+        if low.startswith("required:"):
+            section, line = "required", line.split(":", 1)[1].strip()
+        elif low.startswith("optional:"):
+            section, line = "optional", line.split(":", 1)[1].strip()
+        if not line:
+            continue
+        if (not base and section == "plain" and not re.match(r"^\d\.", line)
+                and len(line) <= 60):
+            base = line
+            continue
+        buckets[section].append(line)
+    return base, buckets
+
+
+def gear_notes(v):
+    """Level-grouped equipment hints taken from the build's inventory_slots."""
+    if not v.gear:
+        return []
+    per_slot = {}
+    for g in v.gear:
+        per_slot.setdefault(g["inv"], set()).add(g["x"])
+    intervals = []
+    for g in v.gear:
+        if (g["lo"], g["hi"]) not in intervals:
+            intervals.append((g["lo"], g["hi"]))
+    lines = []
+    for lo, hi in intervals:
+        lines += ["", f"-- Equipo · {v.label}: NIVEL {lo}-{hi} --"]
+        for g in v.gear:
+            if (g["lo"], g["hi"]) != (lo, hi):
+                continue
+            label = SLOT_LABEL.get(g["inv"], "") or str(g["inv"])
+            if len(per_slot[g["inv"]]) > 1:
+                label += f" (x{g['x']})"      # same slot id, several positions
+            base, b = parse_gear_text(g["text"])
+            if g["unique"]:
+                head = f"UNIQUE OBLIGATORIO: {g['unique']}"
+                if base and base != g["unique"]:
+                    head += f"  — {base}"
+            else:
+                head = f"rare: {base}" if base else "rare: base sin indicar"
+            lines.append(f"  {label}: {head}")
+            if b["required"]:
+                lines.append(f"      Requerido: {' + '.join(b['required'])}")
+            if b["optional"]:
+                lines.append(f"      Opcional: {' + '.join(b['optional'])}")
+            if b["plain"]:
+                tag = "Stats del unique" if g["unique"] else "Stats"
+                lines.append(f"      {tag}: {' + '.join(b['plain'])}")
+    return lines
+
+
+def unique_summary_notes(variants):
+    """One line per level stage that pins specific uniques by name."""
+    lines = []
+    for v in variants:
+        groups = []                       # [((lo, hi), [names])]
+        for g in v.gear:
+            if not g["unique"]:
+                continue
+            iv = (g["lo"], g["hi"])
+            group = next((x for x in groups if x[0] == iv), None)
+            if group is None:
+                group = (iv, [])
+                groups.append(group)
+            if g["unique"] not in group[1]:
+                group[1].append(g["unique"])
+        for (lo, hi), names in groups:
+            lines.append(f"  {v.label} [{lo}-{hi}]: " + ", ".join(names))
+    return lines
+
+
+# ---------------------------------------------------------------- notes
+
+def variant_notes(v):
+    lines = []
+    for lo, hi in v.gem_intervals:
+        lines.append("")
+        lines.append(f"-- {v.label}: NIVEL {lo}-{hi} --")
+        n = 0
+        for s in v.skills:
+            if (s["lo"], s["hi"]) != (lo, hi):
+                continue
+            n += 1
+            line = f"  {n}. {s['name']}"
+            if s["text"]:
+                line += f"  ({s['text'][:70]})"
+            lines.append(line)
+            sup_names = []
+            for sup in s["sups"]:
+                e = GEMS_LOOKUP(sup)
+                sup_names.append(e["name"] if e else sup.split("/")[-1])
+            if sup_names:
+                lines.append(f"      Supports: {' + '.join(sup_names)}")
+    return lines
+
+
+def variant_steps_notes(v):
+    lines = [f"== ORDEN DE ASIGNACION · {v.label} =="]
+    for s in v.steps:
+        lines.append(f"{s['order']:>3}. {s['name']}  [{s['pid']}] node {s['node']}")
+    return lines
+
+
+# ---------------------------------------------------------------- main
+
+def main():
+    global GEMS_KEY, GEMS_GAMEID
+    ap = argparse.ArgumentParser(description=DESCRIPTION)
+    ap.add_argument("build_files", nargs="+")
+    ap.add_argument("--pob-root", default=os.path.expanduser(
+        "~/.local/share/RustyPathOfBuilding2"))
+    ap.add_argument("--out-dir", default=None)
+    ap.add_argument("--no-game", action="store_true")
+    ap.add_argument("--buildplanner", default=None)
+    ap.add_argument("--filter", dest="filters", action="append", default=[],
+                    metavar="FILE",
+                    help="item filter .filter to install into the game folder "
+                         "(repeatable; last one gets selected)")
+    ap.add_argument("--no-filter-select", action="store_true",
+                    help="copy filters but do not touch the game config ini")
+    ap.add_argument("--gamedir", default=None,
+                    help="explicit game folder owning BuildPlanner and the ini")
+    ap.add_argument("--tree-version", default=None)
+    ap.add_argument("--refresh-data", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    args = ap.parse_args()
+
+    paths = [os.path.abspath(os.path.expanduser(f)) for f in args.build_files]
+    for p in paths:
+        if not os.path.exists(p):
+            fail(f"File not found: {p}")
+    filters = [os.path.abspath(os.path.expanduser(f)) for f in args.filters]
+    for p in filters:
+        if not os.path.exists(p):
+            fail(f"Filter file not found: {p}")
+
+    # ---- 1. game BuildPlanner copies
+    if not args.no_game:
+        bp = args.buildplanner or find_buildplanner()
+        if bp:
+            try:
+                os.makedirs(bp, exist_ok=True)
+            except OSError as e:
+                fail(f"Cannot create BuildPlanner folder: {e}")
+            for p in paths:
+                dst = os.path.join(bp, os.path.basename(p))
+                try:
+                    same = False
+                    if os.path.exists(dst):
+                        with open(dst, "rb") as a, open(p, "rb") as b:
+                            same = a.read() == b.read()
+                    if same:
+                        log(f"[=] Game: already in BuildPlanner ({dst})")
+                    else:
+                        if not args.dry_run:
+                            shutil.copy2(p, dst)
+                        log(f"[+] Game: copied to {dst} (restart PoE2 to see it)")
+                except OSError as e:
+                    fail(f"Cannot copy into BuildPlanner folder: {e}")
+        else:
+            log("[!] Game: BuildPlanner folder not found; "
+                "use --buildplanner or --no-game")
+
+    # ---- 1b. game item filters (--filter, last one gets selected)
+    filter_names = []
+    selected_filter = None
+    if filters:
+        if args.no_game:
+            log("[i] Game: --no-game set; skipping filter install/selection")
+        else:
+            gd = (args.gamedir or find_gamedir(args.buildplanner))
+            if gd:
+                try:
+                    os.makedirs(gd, exist_ok=True)
+                except OSError as e:
+                    fail(f"Cannot use game folder {gd}: {e}")
+                filter_names = install_filters(
+                    filters, gd, args.dry_run,
+                    select=not args.no_filter_select)
+                if (not args.no_filter_select and filter_names
+                        and not args.dry_run):
+                    selected_filter = filter_names[-1]
+                elif args.no_filter_select:
+                    selected_filter = None
+            else:
+                log("[!] Game: game folder not found for filters; "
+                    "use --gamedir or --no-game")
+
+    # ---- 2. shared data (tree, passives table, gems)
+    tree_version = args.tree_version or newest_tree_version(args.pob_root)
+    tree_path = os.path.join(args.pob_root, "TreeData", tree_version, "tree.json")
+    try:
+        with open(tree_path) as fh:
+            tree = json.load(fh)
+    except (OSError, json.JSONDecodeError) as e:
+        fail(f"Cannot read PoB tree {tree_path}: {e}")
+    pnodes = {int(k): v for k, v in tree["nodes"].items()}
+    log(f"[i] PoB tree: {tree_version} ({len(pnodes)} nodes)")
+
+    passives = load_passives_data(refresh=args.refresh_data)
+    id2skill = {}
+    for num, entry in passives.items():
+        id2skill.setdefault(entry["id"], []).append(int(num))
+    skill2nodes = {}
+    for nid, n in pnodes.items():
+        skill2nodes.setdefault(n.get("skill"), []).append(nid)
+
+    adj = build_adjacency(pnodes)
+
+    def is_asc(nid):
+        return bool(pnodes[nid].get("ascendancyName"))
+
+    GEMS_KEY, GEMS_GAMEID = parse_gems(args.pob_root)
+
+    # ---- 3. load variants
+    variants = [load_variant(p, pnodes, id2skill, skill2nodes, adj, is_asc)
+                for p in paths]
+
+    # ascendancy: from the first file that declares one; warn on mismatches
+    def resolve_asc(v):
+        asc_internal = v.build.get("ascendancy")
+        if not asc_internal:
+            return None
+        for c in tree["classes"]:
+            for i, a in enumerate(c["ascendancies"]):
+                if a.get("internalId") == asc_internal:
+                    return dict(asc_internal=asc_internal, class_id=c["integerId"],
+                                class_name=c["name"], asc_name=a["name"],
+                                asc_class_id=i + 1)
+        return "not-found"
+
+    asc = None
+    for v in variants:
+        r = resolve_asc(v)
+        if r == "not-found":
+            fail(f"Ascendancy '{v.build.get('ascendancy')}' of {v.label} "
+                 f"not found in PoB tree data")
+        if r is None:
+            continue
+        if asc is None:
+            asc = r
+        elif r != asc:
+            log(f"[!] Variants have different ascendancies "
+                f"({r['asc_name']} vs {asc['asc_name']}); "
+                f"keeping {asc['asc_name']}")
+
+    merged = len(variants) > 1
+    if merged:
+        variants.sort(key=lambda v: (min([s["lo"] for s in v.stages], default=1),
+                                     v.name))
+        log("[i] Merge mode: variants ordered by level: "
+            + " / ".join(v.label for v in variants))
+
+    # build name for output
+    if merged:
+        names = [v.name for v in variants]
+        bname = os.path.commonprefix(names).rstrip(" -")
+        if len(bname) < 8:
+            bname = names[0] + " (merged)"
+    else:
+        bname = variants[0].name
+    log(f"== {bname}")
+
+    for v in variants:
+        if v.unmapped:
+            log(f"[!] {v.label}: unmapped passive ids (skipped in PoB tree): "
+                f"{v.unmapped}")
+
+    # ---- 4. notes
+    notes = [bname]
+    authors = sorted({v.build.get("author") for v in variants
+                      if v.build.get("author")})
+    if authors:
+        notes.append("Autor: " + ", ".join(authors))
+    links, descs = [], []
+    for v in variants:
+        link = v.build.get("link")
+        if link and link not in links:
+            links.append(link)
+        desc = strip_markup(v.build.get("description", ""))
+        if desc and desc not in descs:
+            descs.append(desc)
+    for link in links:
+        notes.append(f"Fuente: {link}")
+
+    if len(descs) > 1:
+        for i, desc in enumerate(descs, 1):
+            notes += ["", f"== DESCRIPCION ({i} de {len(descs)}) ==", desc]
+    else:
+        for desc in descs:
+            notes += ["", "== DESCRIPCION DE LA GUIA ==", desc]
+
+    notes += ["", "== COMO USAR =="]
+    if merged:
+        notes.append("- Esta build FUSIONA varias variantes de la guia. "
+                     "Elige la de tu nivel actual:")
+        for v in variants:
+            lo = min([s["lo"] for s in v.stages], default=1)
+            notes.append(f"    * {v.label}: desde nivel {lo}")
+    notes += ["- Pestana Tree: cambia de Spec segun tu nivel.",
+              "- Pestana Skills: cambia de SKILL SET segun tu nivel "
+              "(desplegable arriba a la izquierda).",
+              "- Cada grupo de skills lleva su funcion en el nombre."]
+    if any(v.gear for v in variants):
+        notes.append("- Equipo: ver 'EQUIPO POR NIVEL' mas abajo (uniques "
+                     "obligatorios y stats objetivo de los rares).")
+    if filter_names:
+        notes.append("- Loot: usa el filtro de objetos de la guia "
+                     "(ver 'FILTRO DE OBJETOS' mas abajo).")
+    for v in variants:
+        if v.bridged:
+            notes.append(f"- {v.label}: nodos puente anadidos automaticamente "
+                         f"(no listados en la guia pero necesarios):")
+            for b, nm in v.bridged:
+                notes.append(f"    {nm} (node {b})")
+
+    if any(v.gear for v in variants):
+        notes += ["", "== EQUIPO POR NIVEL ==",
+                  "- UNIQUE OBLIGATORIO = el autor fija ese unique por nombre; "
+                  "sin el, la build no es la de la guia.",
+                  "- El resto son rares: llega a los stats 'Requerido' con ese "
+                  "tipo de base ('Opcional' = margen de mejora).",
+                  "- Los # son valores, no tiradas: el .build no guarda afijos "
+                  "ni rollos, asi que esto es un objetivo del autor.",
+                  "- En el juego: Build Planner -> pasa el raton por el slot."]
+        uniques = unique_summary_notes(variants)
+        if uniques:
+            notes += ["", "UNIQUES FIJADOS POR LA GUIA:"] + uniques + [
+                "  (una variante que no aparezca aqui no exige unique)"]
+        else:
+            notes += ["", "Esta guia no fija ningun unique: todo son rares."]
+        for v in variants:
+            if merged:
+                notes += ["", f"########## VARIANTE: {v.label} ##########"]
+            notes += gear_notes(v)
+
+    if filter_names:
+        notes += ["", "== FILTRO DE OBJETOS ==",
+                  "- Instalado(s) en el juego: " + ", ".join(filter_names),
+                  "  (carpeta 'My Games/Path of Exile 2'; NO en OnlineFilters)"]
+        if selected_filter:
+            notes.append(f"- Seleccionado en el juego: {selected_filter} "
+                         "(Options -> Game -> Item Filter).")
+        else:
+            notes.append("- Seleccion manual: Options -> Game -> Item Filter "
+                         "-> elige uno de la lista.")
+
+    notes += ["", "== SKILLS Y SUPPORTS POR NIVEL =="]
+    for v in variants:
+        if merged:
+            notes.append("")
+            notes.append(f"########## VARIANTE: {v.label} ##########")
+        notes += variant_notes(v)
+
+    for v in variants:
+        if v.steps:
+            notes.append("")
+            if merged:
+                notes += variant_steps_notes(v)
+            else:
+                notes += variant_steps_notes(v)
+
+    notes_text = "\n".join(notes).replace("&", "&amp;").replace("<", "&lt;")
+
+    # ---- 5. assemble XML
+    gem_failures = []
+    specs, sets = [], []
+    if merged:
+        for v in variants:
+            for st in v.stages:
+                specs.append(spec_xml(v, st, asc or NO_ASC, True, tree_version))
+        for i, v in enumerate(variants, 1):
+            x = variant_skillset_xml(i, v, gem_failures)
+            if x:
+                sets.append(x)
+        build_level = max(min([s["lo"] for s in v.stages], default=1)
+                          for v in variants)
+    else:
+        v = variants[0]
+        for st in v.stages:
+            specs.append(spec_xml(v, st, asc or NO_ASC, False, tree_version))
+        for i, (lo, hi) in enumerate(v.gem_intervals, 1):
+            x = stage_skillset_xml(i, lo, hi, v, gem_failures)
+            if x:
+                sets.append(x)
+        build_level = v.stages[-1]["lo"] if v.stages else 1
+
+    asc = asc or NO_ASC
+    xml_text = f'''<?xml version="1.0" encoding="UTF-8"?>
+<PathOfBuilding2>
+\t<Build buildName="{xml_escape(bname)}" className="{xml_escape(asc['class_name'] or '')}" ascendClassName="{xml_escape(asc['asc_name'] or '')}" mainSocketGroup="1" viewMode="TREE" level="{build_level}" targetVersion="0_1">
+\t</Build>
+\t<Notes>
+{notes_text}
+\t</Notes>
+\t<Tree activeSpec="1">
+{chr(10).join(specs)}
+\t</Tree>
+\t<Skills showSupportGemTypes="ALL" activeSkillSet="1" showLegacyGems="false" sortGemsByDPS="false" defaultGemLevel="normalMaximum" defaultGemQuality="0">
+{chr(10).join(sets)}
+\t</Skills>
+\t<Calcs>
+\t\t<Input name="showEnemyLevel" number="20"/>
+\t</Calcs>
+\t<Config activeConfigSet="1">
+\t\t<ConfigSet id="1" title="Default"/>
+\t</Config>
+\t<TreeView zoomLevel="8" zoomX="-439" zoomY="358" showStatDifferences="true" searchStr=""/>
+\t<Import lastRealm="PoE2" exportParty="false" lastLeague="" importLink="" lastCharacterHash=""/>
+\t<Party destination="All" append="false" ShowAdvanceTools="false"/>
+</PathOfBuilding2>
+'''
+
+    try:
+        minidom.parseString(xml_text)  # raises if broken
+    except Exception as e:
+        fail(f"Generated XML is not well-formed (bug, please report): {e}")
+
+    out_dir = args.out_dir or os.path.join(
+        args.pob_root, "userdata", "Path of Building (PoE2)", "Builds")
+    safe = re.sub(r"[^\w \-().]", "_", bname).strip() or "imported-build"
+    out_path = os.path.join(out_dir, f"{safe}.xml")
+    if not args.dry_run:
+        try:
+            os.makedirs(out_dir, exist_ok=True)
+            with open(out_path, "w") as fh:
+                fh.write(xml_text)
+        except OSError as e:
+            fail(f"Cannot write {out_path}: {e}")
+    log(f"[+] PoB: wrote {out_path} ({len(xml_text)} bytes)")
+    if gem_failures:
+        log(f"[!] Gems not found in PoB data (skipped): {sorted(set(gem_failures))}")
+    specs_desc = " / ".join(
+        f"lvl {st['lo']}-{st['hi']} ({len(st['nodes'])} nodos)"
+        for v in variants for st in v.stages)
+    log(f"[i] Specs: {specs_desc}")
+    log("[i] Tip: abre la build en PoB y usa Import/Export -> Copy code "
+        "para Exile Compass.")
+
+
+if __name__ == "__main__":
+    main()
