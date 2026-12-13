@@ -6,21 +6,43 @@
 #
 # gui_launcher.py is the entry point (no args -> GUI; args -> the tested
 # CLI). The launcher loads poe2-import-build.py dynamically, so the main
-# script travels as data and the stdlib Tk widgets need explicit hidden
-# imports.
+# script travels as data: PyInstaller never analyzes its imports. Every
+# module the script imports (glob, urllib.request, xml.dom.minidom, ...)
+# must therefore be declared as hiddenimports. To keep that list correct
+# as the tool evolves, it is derived automatically from the script's own
+# import statements (all of them, including function-local ones).
+
+import ast
+
+
+def _hidden_imports(script):
+    """Union of the script's own imports and the Tk widgets the windowed
+    GUI needs (kept explicit because the GUI code imports Tk lazily and
+    in some paths conditionally)."""
+    mods = {
+        "tkinter",
+        "tkinter.filedialog",
+        "tkinter.messagebox",
+        "tkinter.scrolledtext",
+        "tkinter.ttk",
+    }
+    with open(script, encoding="utf-8") as fh:
+        tree = ast.parse(fh.read(), filename=script)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            mods.update(alias.name for alias in node.names)
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module:
+                mods.add(node.module)
+    return sorted(mods)
+
 
 a = Analysis(
     ["gui_launcher.py"],
     pathex=["."],
     binaries=[],
     datas=[("poe2-import-build.py", ".")],
-    hiddenimports=[
-        "tkinter",
-        "tkinter.filedialog",
-        "tkinter.messagebox",
-        "tkinter.scrolledtext",
-        "tkinter.ttk",
-    ],
+    hiddenimports=_hidden_imports("poe2-import-build.py"),
     hookspath=[],
     runtime_hooks=[],
     excludes=[],
