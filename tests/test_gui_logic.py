@@ -14,10 +14,19 @@ Rules covered:
   5. gui_validate_state: complete valid state -> no errors.
   6. The CLI advertises --gui and --no-pob in --help (GUI entry point).
   7. Importing the module stays Tk-free (tkinter not imported).
+  8. gui_state_dir(frozen, executable, script_dir): the exe's own folder
+     when frozen (SCRIPT_DIR/_MEIPASS is ephemeral there), the script's
+     folder otherwise.
+  9. gui_load_config/gui_save_config: portable JSON roundtrip of the six
+     persisted keys; missing, corrupted or non-dict file -> all-defaults;
+     builds/filters never persisted; unwritable target -> False, no raise.
+ 10. gui_log_header(): first log line naming TOOL_VERSION + local time.
+ 11. TOOL_VERSION is defined and shown (title uses it).
 
 Usage: python3 tests/test_gui_logic.py
 """
 
+import datetime
 import importlib.util
 import os
 import subprocess
@@ -100,6 +109,47 @@ def main():
         dict(builds=[b1, b2], filters=[f1, f2], gamedir="/g",
              pob_root="/pob"))
     check("valid state -> no errors", errs == [], str(errs))
+
+    print("== gui portable config + log (unit) ==")
+    check("TOOL_VERSION defined", mod.TOOL_VERSION == "1.0.0",
+          repr(getattr(mod, "TOOL_VERSION", None)))
+    appdir = os.path.join(tmp, "appdir")
+    os.makedirs(appdir)
+    exe = os.path.join(appdir, "PoE2BuildImporter.exe")
+    check("state dir frozen -> exe folder",
+          mod.gui_state_dir(True, exe, "/repo") == appdir,
+          "gui_state_dir missing or wrong")
+    check("state dir dev -> script folder",
+          mod.gui_state_dir(False, exe, "/repo") == "/repo")
+    cfg_path = mod.gui_config_path(appdir)
+    check("config file name",
+          os.path.basename(cfg_path) == "PoE2BuildImporter.json", cfg_path)
+    st = dict(builds=[b1], filters=[f1], gamedir="/g", pob_root="/pob",
+              out_dir="", no_game=False, no_pob=True,
+              no_filter_select=False)
+    check("save returns True", mod.gui_save_config(cfg_path, st) is True)
+    loaded = mod.gui_load_config(cfg_path)
+    check("roundtrip keeps only set config keys",
+          loaded == dict(gamedir="/g", pob_root="/pob", no_pob=True),
+          repr(loaded))
+    check("load missing file -> defaults",
+          mod.gui_load_config(os.path.join(appdir, "none.json")) == {})
+    with open(cfg_path, "w", encoding="utf-8") as fh:
+        fh.write("{corrupted json")
+    check("load corrupted -> defaults", mod.gui_load_config(cfg_path) == {})
+    with open(cfg_path, "w", encoding="utf-8") as fh:
+        fh.write('["a list"]')
+    check("load non-dict -> defaults", mod.gui_load_config(cfg_path) == {})
+    ro = os.path.join(tmp, "missingdir", "cfg.json")
+    check("save to unwritable dir -> False (no raise)",
+          mod.gui_save_config(ro, st) is False)
+    hdr = mod.gui_log_header(now=datetime.datetime(2026, 12, 13, 16, 0, 0))
+    check("log header names version + local time",
+          hdr == f"PoE2 Build Importer {mod.TOOL_VERSION} 2026-12-13 16:00:00",
+          hdr)
+    check("log file name",
+          os.path.basename(mod.gui_log_path(appdir))
+          == "PoE2BuildImporter.log")
 
     print("== CLI surface (subprocess) ==")
     r = subprocess.run([sys.executable, SCRIPT, "--help"],

@@ -1410,6 +1410,71 @@ def main():
 
 POB_ROOT_DEFAULT = os.path.expanduser("~/.local/share/RustyPathOfBuilding2")
 
+TOOL_VERSION = "1.0.0"
+GUI_CONFIG_NAME = "PoE2BuildImporter.json"
+GUI_LOG_NAME = "PoE2BuildImporter.log"
+GUI_CONFIG_KEYS = ("gamedir", "pob_root", "out_dir",
+                   "no_game", "no_pob", "no_filter_select")
+
+
+def gui_state_dir(frozen, executable, script_dir):
+    """Folder that owns the portable GUI config/log: the exe's own
+    folder when frozen (SCRIPT_DIR is the ephemeral PyInstaller _MEIPASS
+    there), the script's folder when running from the repo."""
+    if frozen:
+        return os.path.dirname(executable)
+    return script_dir
+
+
+def gui_config_path(base_dir):
+    return os.path.join(base_dir, GUI_CONFIG_NAME)
+
+
+def gui_log_path(base_dir):
+    return os.path.join(base_dir, GUI_LOG_NAME)
+
+
+def gui_load_config(path):
+    """Persisted GUI settings, or {} (= all defaults) when the file is
+    missing, unreadable, corrupted or not a dict of the known keys."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for key in GUI_CONFIG_KEYS:
+        val = data.get(key)
+        if key in ("no_game", "no_pob", "no_filter_select"):
+            if isinstance(val, bool):
+                out[key] = val
+        elif isinstance(val, str) and val:
+            out[key] = val
+    return out
+
+
+def gui_save_config(path, state):
+    """Persist the GUI_CONFIG_KEYS of state (only set values; the builds
+    and filters lists are session data and never saved). Returns False,
+    never raises, when the target folder is not writable."""
+    payload = {k: state[k] for k in GUI_CONFIG_KEYS if state.get(k)}
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, indent=2, sort_keys=True)
+            fh.write("\n")
+        return True
+    except OSError:
+        return False
+
+
+def gui_log_header(now=None):
+    """First line of the per-run log file: tool version + local time."""
+    now = now or datetime.datetime.now()
+    return (f"PoE2 Build Importer {TOOL_VERSION} "
+            f"{now.strftime('%Y-%m-%d %H:%M:%S')}")
+
 
 def gui_build_command(state):
     """Pure: GUI state dict -> CLI argv (program name excluded)."""
@@ -1455,8 +1520,13 @@ class _GuiApp:
         self.root = root
         self.builds = []
         self.filters = []
-        root.title("PoE2 Build Importer")
+        self.log_file = None
+        self.state_dir = gui_state_dir(getattr(sys, "frozen", False),
+                                      sys.executable, SCRIPT_DIR)
+        cfg = gui_load_config(gui_config_path(self.state_dir))
+        root.title(f"PoE2 Build Importer {TOOL_VERSION}")
         root.minsize(700, 520)
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
 
         top = ttk.Frame(root, padding=8)
         top.pack(fill="both", expand=True)
@@ -1483,28 +1553,30 @@ class _GuiApp:
                    command=self.add_filters).pack(fill="x")
         ttk.Button(fb, text="Quitar",
                    command=self.rm_filter).pack(fill="x", pady=4)
-        self.var_noselect = tk.BooleanVar(value=False)
+        self.var_noselect = tk.BooleanVar(
+            value=bool(cfg.get("no_filter_select")))
         ttk.Checkbutton(
             flt, text="Copiar filtros pero no tocar el ini del juego",
             variable=self.var_noselect).pack(fill="x")
 
         dirs = ttk.Labelframe(top, text="Carpetas", padding=6)
         dirs.pack(fill="x")
-        gd = detect_game_dir() or ""
+        gd = cfg.get("gamedir") or detect_game_dir() or ""
         self.ent_game = self._dir_row(dirs, "Carpeta del juego:", gd)
-        pob = POB_ROOT_DEFAULT if os.path.isdir(
-            os.path.join(POB_ROOT_DEFAULT, "TreeData")) else ""
+        pob = cfg.get("pob_root") or (POB_ROOT_DEFAULT if os.path.isdir(
+            os.path.join(POB_ROOT_DEFAULT, "TreeData")) else "")
         self.ent_pob = self._dir_row(dirs, "PoB (opcional):", pob)
         self.ent_out = self._dir_row(
-            dirs, "XML de PoB en... (opcional):", "")
+            dirs, "XML de PoB en... (opcional):",
+            cfg.get("out_dir") or "")
 
         opts = ttk.Frame(top)
         opts.pack(fill="x", pady=6)
-        self.var_nogame = tk.BooleanVar(value=False)
+        self.var_nogame = tk.BooleanVar(value=bool(cfg.get("no_game")))
         ttk.Checkbutton(opts, text="No tocar el juego",
                          variable=self.var_nogame).pack(side="left")
         self.var_nopob = tk.BooleanVar(
-            value=not os.path.isdir(
+            value=bool(cfg.get("no_pob")) or not os.path.isdir(
                 os.path.join(POB_ROOT_DEFAULT, "TreeData")))
         ttk.Checkbutton(opts, text="Sin XML de PoB",
                         variable=self.var_nopob).pack(side="left", padx=8)
@@ -1513,6 +1585,8 @@ class _GuiApp:
         self.btn_run = ttk.Button(opts, text="Importar",
                                   command=self.run_import)
         self.btn_run.pack(side="right")
+        ttk.Button(opts, text="Copiar log",
+                   command=self.copy_log).pack(side="right", padx=6)
 
         self.txt_log = scrolledtext.ScrolledText(top, height=12,
                                                  state="disabled")
@@ -1590,6 +1664,49 @@ class _GuiApp:
         self.txt_log.insert("end", line.rstrip("\n") + "\n")
         self.txt_log.see("end")
         self.txt_log.configure(state="disabled")
+        if self.log_file:
+            try:
+                self.log_file.write(line.rstrip("\n") + "\n")
+                self.log_file.flush()
+            except OSError:
+                self.log_file = None
+
+    def copy_log(self):
+        """Whole log to the clipboard, for sharing a run's output."""
+        self.txt_log.configure(state="normal")
+        text = self.txt_log.get("1.0", "end")
+        self.txt_log.configure(state="disabled")
+        self.root.clipboard_clear()
+        self.root.clipboard_append(text.rstrip("\n"))
+        self.lbl_status.configure(text="Log copiado")
+
+    def _save_config(self, st):
+        if not gui_save_config(gui_config_path(self.state_dir), st):
+            self.log_line("[gui] aviso: no se pudo guardar la config "
+                          "(carpeta de solo lectura?)")
+
+    def _open_log_file(self):
+        """Per-run log file, overwritten on each import run."""
+        self._close_log_file()
+        try:
+            self.log_file = open(gui_log_path(self.state_dir), "w",
+                                 encoding="utf-8")
+            self.log_file.write(gui_log_header() + "\n")
+        except OSError:
+            self.log_file = None
+
+    def _close_log_file(self):
+        if self.log_file:
+            try:
+                self.log_file.close()
+            except OSError:
+                pass
+            self.log_file = None
+
+    def _on_close(self):
+        self._close_log_file()
+        self._save_config(self.state())
+        self.root.destroy()
 
     def run_import(self):
         st = self.state()
@@ -1597,6 +1714,8 @@ class _GuiApp:
         if errs:
             messagebox.showerror("PoE2 Build Importer", "\n".join(errs))
             return
+        self._save_config(st)
+        self._open_log_file()
         argv = gui_build_command(st)
         if getattr(sys, "frozen", False):
             cmd = [sys.executable] + argv
@@ -1618,6 +1737,7 @@ class _GuiApp:
         self.root.after(0, lambda: self._done(rc))
 
     def _done(self, rc):
+        self._close_log_file()
         self.btn_run.configure(state="normal")
         self.lbl_status.configure(text=f"Terminado (exit {rc})")
 

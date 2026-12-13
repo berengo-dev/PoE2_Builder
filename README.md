@@ -61,6 +61,15 @@ importación **se ajusta sola**: copia el `.build` al BuildPlanner del juego,
 instala los filtros si los hay, y omite el XML de PoB con un aviso — mismo
 comportamiento que `--no-pob`. El exit code es 0.
 
+La GUI recuerda tus carpetas y opciones entre sesiones en un config
+portátil (`PoE2BuildImporter.json`) junto al ejecutable — junto al `.exe`
+en Windows, junto al script en Linux — y se puede borrar para volver a los
+defectos. Cada importación escribe además `PoE2BuildImporter.log` (se
+sobreescribe por ejecución) con la versión y fecha en la primera línea, y
+el botón **Copiar log** lleva todo el log al portapapeles para compartirlo
+con quien te dé soporte. La versión de la herramienta se muestra en el
+título de la ventana.
+
 ### Modo fusión (multi-variante)
 
 MaxRoll exporta una variante por archivo (`Hollow Palm Campaign`, `Mapping`,
