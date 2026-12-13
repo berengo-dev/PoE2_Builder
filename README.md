@@ -36,6 +36,9 @@ poe2-import-build ~/Downloads/mi-build.build
 poe2-import-build mi-build.build --no-game --out-dir /tmp/prueba
 poe2-import-build mi-build.build --refresh-data   # actualizar tabla de IDs
 poe2-import-build builds/*.build --filter neverSink-regular.filter
+poe2-import-build mi-build.build --neversink 1
+                   # descarga NeverSink tier 1-REGULAR del repo oficial y lo
+                   # instala como --filter (también 0-6 o el nombre exacto)
 poe2-import-build mi-build.build --filter lvl.filter --filter endgame.filter
                    # los dos se instalan; 'endgame' queda seleccionado
 poe2-import-build mi-build.build --no-pob
@@ -60,6 +63,12 @@ Sin Path of Building en la máquina (o sin sus datos en `--pob-root`), la
 importación **se ajusta sola**: copia el `.build` al BuildPlanner del juego,
 instala los filtros si los hay, y omite el XML de PoB con un aviso — mismo
 comportamiento que `--no-pob`. El exit code es 0.
+
+Para el filtro de objetos, la GUI ofrece además **Descargar NeverSink**: un
+desplegable con los 7 tiers oficiales (0-SOFT … 6-UBER-PLUS-STRICT); el
+tier elegido se descarga del repo oficial y se instala como un `--filter`
+más (repite o combina con filtros propios; el último queda seleccionado).
+Sin red, el error es limpio y no se escribe nada.
 
 La GUI recuerda tus carpetas y opciones entre sesiones en un config
 portátil (`PoE2BuildImporter.json`) junto al ejecutable — junto al `.exe`

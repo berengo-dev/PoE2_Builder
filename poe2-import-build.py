@@ -55,7 +55,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
+import urllib.error
+import urllib.parse
 import urllib.request
 import xml.dom.minidom as minidom
 from typing import NoReturn
@@ -616,6 +619,85 @@ def install_filters(filters, gamedir, dry_run, select):
     return names
 
 
+# ------------------------------------------------- NeverSink filter download
+
+# Verified from the official repo contents (branch main, root files):
+# https://github.com/NeverSinkDev/NeverSink-Filter-for-PoE2
+NEVERSINK_TIERS = {
+    "0": "0-SOFT",
+    "1": "1-REGULAR",
+    "2": "2-SEMI-STRICT",
+    "3": "3-STRICT",
+    "4": "4-VERY-STRICT",
+    "5": "5-UBER-STRICT",
+    "6": "6-UBER-PLUS-STRICT",
+}
+NEVERSINK_URL_BASE = ("https://raw.githubusercontent.com/NeverSinkDev/"
+                      "NeverSink-Filter-for-PoE2/main/")
+
+
+def neversink_tier(spec):
+    """Resolve a user tier spec ('0'..'6' or e.g. '1-REGULAR', case
+    insensitive) to the canonical tier key, or None when unknown."""
+    s = str(spec).strip().upper()
+    if s in NEVERSINK_TIERS:
+        return s
+    for key, name in NEVERSINK_TIERS.items():
+        if name.upper() == s or name.upper().split("-", 1)[-1] == s:
+            return key
+    return None
+
+
+def neversink_filename(tier):
+    return f"NeverSink's filter 2 - {NEVERSINK_TIERS[tier]}.filter"
+
+
+def neversink_url(tier):
+    return NEVERSINK_URL_BASE + urllib.parse.quote(neversink_filename(tier))
+
+
+def download_filter_bytes(url, timeout=20):
+    """Bytes of a filter URL (raises URLError/OSError on failure)."""
+    with urllib.request.urlopen(url, timeout=timeout) as resp:
+        return resp.read()
+
+
+def prepare_neversink_filters(specs, fetch=None):
+    """Download the requested NeverSink tiers into a temp folder under
+    their canonical filenames, ready to be installed like --filter files.
+
+    Returns (paths, error): on any unknown tier or failed download,
+    (None, message) and nothing has been written for later steps. All
+    tiers are resolved BEFORE any download starts, so a bad tier never
+    leaves a half-downloaded set.
+    """
+    fetch = fetch or download_filter_bytes
+    planned = []
+    for spec in specs:
+        tier = neversink_tier(spec)
+        if tier is None:
+            return None, (f"Unknown NeverSink tier: {spec!r} "
+                           "(use 0-6 or the exact name, e.g. 1-REGULAR)")
+        planned.append((tier, neversink_url(tier)))
+    out_dir = tempfile.mkdtemp(prefix="poe2-neversink-")
+    paths = []
+    for tier, url in planned:
+        fname = neversink_filename(tier)
+        try:
+            data = fetch(url)
+        except (urllib.error.URLError, OSError, ValueError) as e:
+            return None, (f"Cannot download NeverSink filter "
+                           f"{tier} ({fname}): {e}")
+        path = os.path.join(out_dir, fname)
+        try:
+            with open(path, "wb") as fh:
+                fh.write(data)
+        except OSError as e:
+            return None, f"Cannot write {fname}: {e}"
+        paths.append(path)
+    return paths, None
+
+
 def newest_tree_version(pob_root):
     tdata = os.path.join(pob_root, "TreeData")
     try:
@@ -1066,6 +1148,12 @@ def main():
                     metavar="FILE",
                     help="item filter .filter to install into the game folder "
                          "(repeatable; last one gets selected)")
+    ap.add_argument("--neversink", dest="neversink", action="append",
+                    default=[], metavar="TIER",
+                    help="download a NeverSink PoE2 filter tier (0-6 or a "
+                         "name like 1-REGULAR) from the official repo and "
+                         "install it like --filter (repeatable; last one "
+                         "gets selected)")
     ap.add_argument("--no-filter-select", action="store_true",
                     help="copy filters but do not touch the game config ini")
     ap.add_argument("--gamedir", default=None,
@@ -1093,6 +1181,13 @@ def main():
     for p in filters:
         if not os.path.exists(p):
             fail(f"Filter file not found: {p}")
+    if args.neversink:
+        dl_paths, err = prepare_neversink_filters(args.neversink)
+        if err or not dl_paths:
+            fail(err or "NeverSink download failed")
+        filters += dl_paths
+        log("[+] NeverSink: downloaded "
+            + ", ".join(os.path.basename(p) for p in dl_paths))
 
     # ---- 1. game BuildPlanner copies
     if not args.no_game:
@@ -1481,6 +1576,8 @@ def gui_build_command(state):
     argv = [str(p) for p in state.get("builds", [])]
     for f in state.get("filters", []):
         argv += ["--filter", str(f)]
+    if state.get("neversink"):
+        argv += ["--neversink", str(state["neversink"])]
     if state.get("no_game"):
         argv.append("--no-game")
     if state.get("no_pob"):
@@ -1558,6 +1655,14 @@ class _GuiApp:
         ttk.Checkbutton(
             flt, text="Copiar filtros pero no tocar el ini del juego",
             variable=self.var_noselect).pack(fill="x")
+        nf = ttk.Frame(flt)
+        nf.pack(fill="x", pady=(4, 0))
+        ttk.Label(nf, text="Descargar NeverSink:").pack(side="left")
+        self.cmb_neversink = ttk.Combobox(
+            nf, state="readonly", width=22,
+            values=[NEVERSINK_TIERS[k] for k in sorted(NEVERSINK_TIERS)])
+        self.cmb_neversink.set("")
+        self.cmb_neversink.pack(side="left", padx=6)
 
         dirs = ttk.Labelframe(top, text="Carpetas", padding=6)
         dirs.pack(fill="x")
@@ -1654,6 +1759,7 @@ class _GuiApp:
                     no_game=self.var_nogame.get(),
                     no_pob=self.var_nopob.get(),
                     no_filter_select=self.var_noselect.get(),
+                    neversink=self.cmb_neversink.get() or None,
                     gamedir=self.ent_game.get().strip() or None,
                     buildplanner=None,
                     pob_root=self.ent_pob.get().strip() or None,
