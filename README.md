@@ -115,9 +115,13 @@ Notas honestas para la primera vez:
 
 - Ejecutable: `~/.local/bin/poe2-import-build` (symlink a `poe2-import-build.py`).
 - Rusty Path of Building 2 con sus datos (`~/.local/share/RustyPathOfBuilding2`).
-- Caché: `data/passives_default.json` (tabla de IDs `PassiveSkills` de GGG, del
-  proyecto chesler410/poe2-build-forge). Se descarga automáticamente la
+- Caché: `data/passives_default.json` (tabla de IDs `PassiveSkills` de GGG,
+  extraída del export RePoE repoe-fork/poe2 `data/passive_skill_trees/Default.json`
+  y reducida a los 6 campos del caché). Se descarga automáticamente la
   primera vez y se refresca con `--refresh-data` o si tiene más de 14 días.
+- Árboles: PoB2 dejó de publicar `tree.json` en versiones nuevas (p. ej.
+  `TreeData/1_0` solo trae `tree.lua`); la herramienta parsea ese dialecto
+  Lua directamente (unos segundos más por corrida).
 - Python 3 estándar (sin dependencias externas).
 
 ## Notas

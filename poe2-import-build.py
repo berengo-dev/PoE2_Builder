@@ -38,8 +38,12 @@ Options:
   --dry-run          Do everything except writing files
 
 Data cache: <script dir>/data/passives_default.json (GGG PassiveSkills id ->
-skill number) is downloaded on first use from the chesler410/poe2-build-forge
-repo and refreshed with --refresh-data or automatically when older than 14 days.
+skill number) is downloaded on first use from the RePoE export
+(repoe-fork/poe2, data/passive_skill_trees/Default.json) and refreshed
+with --refresh-data or automatically when older than 14 days.
+
+Trees: PoB2 ships tree.json per version; newer versions (e.g. TreeData/1_0)
+only carry tree.lua, which is parsed directly (a few seconds slower).
 """
 
 import argparse
@@ -58,8 +62,8 @@ from typing import NoReturn
 
 SCRIPT_DIR = os.path.dirname(os.path.realpath(__file__))
 DATA_DIR = os.path.join(SCRIPT_DIR, "data")
-PASSIVES_URL = ("https://raw.githubusercontent.com/chesler410/poe2-build-forge/"
-                "main/packages/core/data/pruned/passives_default.json")
+PASSIVES_URL = ("https://raw.githubusercontent.com/repoe-fork/poe2/master/"
+                "data/passive_skill_trees/Default.json")
 PASSIVES_FILE = os.path.join(DATA_DIR, "passives_default.json")
 DATA_MAX_AGE_DAYS = 14
 
@@ -100,7 +104,236 @@ def norm_interval(interval):
     return list(interval)
 
 
+# ---------------------------------------------------------------- Lua trees
+
+
+class LuaParseError(ValueError):
+    """Raised when a PoB tree.lua file deviates from the expected dialect."""
+
+
+class _LuaParser:
+    """Parser for PoB's machine-generated Lua table dumps (tree.lua).
+
+    Supports the constructs PoB actually emits: 'return { ... }', keys as
+    bare identifiers, ["quoted"] strings and [n] integers, and values as
+    strings (with \" \\ \n \t \r escapes), integers, floats, booleans and
+    nested tables. Contiguous [1..n] tables are returned as lists to match
+    the shapes the equivalent tree.json would produce.
+    """
+
+    _NUM_RE = re.compile(r"-?\d+\.?\d*(?:[eE][-+]?\d+)?")
+    _KEY_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=")
+    _STR_CHUNK_CACHE = {}
+
+    def __init__(self, text):
+        self.s = text
+        self.i = 0
+
+    def error(self, msg) -> NoReturn:
+        line = self.s.count("\n", 0, self.i) + 1
+        raise LuaParseError(f"{msg} at line {line} (offset {self.i})")
+
+    def skip_ws(self):
+        s, n = self.s, len(self.s)
+        i = self.i
+        while i < n:
+            c = s[i]
+            if c in " \t\r\n":
+                i += 1
+            elif c == "-" and s.startswith("--", i):
+                nl = s.find("\n", i)
+                i = n if nl < 0 else nl + 1
+            else:
+                break
+        self.i = i
+
+    def parse(self):
+        self.skip_ws()
+        if not self.s.startswith("return", self.i):
+            self.error("expected 'return'")
+        self.i += len("return")
+        val = self.parse_value()
+        self.skip_ws()
+        if self.i != len(self.s):
+            self.error("trailing content")
+        return val
+
+    def parse_value(self):
+        self.skip_ws()
+        if self.i >= len(self.s):
+            self.error("unexpected end of input")
+        c = self.s[self.i]
+        if c == "{":
+            return self.parse_table()
+        if c in ('"', "'"):
+            return self.parse_string(c)
+        m = re.match(r"true\b|false\b", self.s[self.i:])
+        if m is not None:
+            self.i += len(m.group(0))
+            return m.group(0) == "true"
+        m = self._NUM_RE.match(self.s, self.i)
+        if m:
+            tok = m.group(0)
+            self.i = m.end()
+            return float(tok) if ("." in tok or "e" in tok or "E" in tok) \
+                else int(tok)
+        self.error("unparsable value")
+
+    def _str_chunk_re(self, q):
+        rx = self._STR_CHUNK_CACHE.get(q)
+        if rx is None:
+            rx = re.compile("[^\\\\" + q + "]*")
+            self._STR_CHUNK_CACHE[q] = rx
+        return rx
+    def parse_string(self, q):
+        self.i += 1  # consume the opening quote
+        chunk_re = self._str_chunk_re(q)
+        out = []
+        escapes = {"n": "\n", "t": "\t", "r": "\r", '"': '"',
+                   "'": "'", "\\": "\\", "/": "/"}
+        while True:
+            if self.i >= len(self.s):
+                self.error("unterminated string")
+            m = chunk_re.match(self.s, self.i)
+            if m is not None and m.end() > self.i:
+                out.append(m.group(0))
+                self.i = m.end()
+                continue
+            c = self.s[self.i]
+            if c == q:
+                self.i += 1
+                return "".join(out)
+            if c == "\\":
+                if self.i + 1 >= len(self.s):
+                    self.error("bad escape")
+                out.append(escapes.get(self.s[self.i + 1], self.s[self.i + 1]))
+                self.i += 2
+            else:
+                out.append(c)
+                self.i += 1
+
+    def parse_key(self):
+        # assumes skip_ws done; returns the key, or None for a positional entry
+        c = self.s[self.i]
+        if c == "[":
+            self.i += 1
+            self.skip_ws()
+            if self.s[self.i] in ('"', "'"):
+                key = self.parse_string(self.s[self.i])
+            else:
+                m = self._NUM_RE.match(self.s, self.i)
+                if m is None or not m.group(0).lstrip("-").isdigit():
+                    self.error("bad [key]")
+                key = int(m.group(0))
+                self.i = m.end()
+            self.skip_ws()
+            if self.s[self.i] != "]":
+                self.error("expected ]")
+            self.i += 1
+            self.skip_ws()
+            if self.s[self.i] != "=":
+                self.error("expected = after [key]")
+            self.i += 1
+            return key
+        m = self._KEY_RE.match(self.s, self.i)
+        if m:
+            self.i = m.end()
+            return m.group(1)
+        return None
+
+    def parse_table(self):
+        self.i += 1  # consume {
+        items = {}
+        n_pos = 0
+        while True:
+            self.skip_ws()
+            if self.i >= len(self.s):
+                self.error("unterminated table")
+            if self.s[self.i] == "}":
+                self.i += 1
+                break
+            key = self.parse_key()
+            val = self.parse_value()
+            if key is None:
+                n_pos += 1
+                items[n_pos] = val
+            else:
+                items[key] = val
+            self.skip_ws()
+            if self.i < len(self.s) and self.s[self.i] in ",;":
+                self.i += 1
+        if items and all(isinstance(k, int) for k in items) \
+                and sorted(items) == list(range(1, len(items) + 1)):
+            return [items[k] for k in range(1, len(items) + 1)]
+        return items
+
+
+def load_lua_table(path) -> dict:
+    """Parse a PoB Lua table dump (tree.lua) into Python structures."""
+    try:
+        with open(path) as fh:
+            tree = _LuaParser(fh.read()).parse()
+    except (OSError, LuaParseError) as e:
+        fail(f"Cannot parse PoB tree {path}: {e}")
+    if not isinstance(tree, dict):
+        fail(f"PoB tree {path}: expected a table at the top level")
+    return tree
+
+
+def load_tree_data(pob_root, tree_version) -> tuple[dict, str]:
+    """Load a PoB tree: tree.json when present, else parse tree.lua.
+
+    PoB2 stopped shipping tree.json for new tree versions (TreeData/1_0
+    only has tree.lua), so the Lua dialect is parsed directly. Returns
+    (tree, source) where source names the file actually read.
+    """
+    tdir = os.path.join(pob_root, "TreeData", tree_version)
+    json_path = os.path.join(tdir, "tree.json")
+    if os.path.exists(json_path):
+        try:
+            with open(json_path) as fh:
+                return json.load(fh), "tree.json"
+        except (OSError, json.JSONDecodeError) as e:
+            fail(f"Cannot read PoB tree {json_path}: {e}")
+    lua_path = os.path.join(tdir, "tree.lua")
+    if os.path.exists(lua_path):
+        log(f"[i] tree.json missing for {tree_version}; "
+            f"parsing tree.lua (takes a few seconds)...")
+        return load_lua_table(lua_path), "tree.lua"
+    fail(f"Cannot read PoB tree: neither tree.json nor tree.lua exists "
+         f"in {tdir}")
+
+
 # ---------------------------------------------------------------- data cache
+
+# Fields kept in the pruned cache file (kept identical to the historical
+# chesler410/poe2-build-forge pruned format so old caches stay loadable).
+PASSIVES_FIELDS = ("id", "name", "is_notable", "is_keystone",
+                   "is_jewel_socket", "ascendancy")
+
+
+def prune_passives(raw):
+    """Reduce a passives table to the small cache format.
+
+    Accepts either the raw RePoE passive_skill_trees export (a dict with
+    art/groups/passives/... where every passive is keyed by its hash and
+    carries many more fields) or an already-pruned cache, which passes
+    through unchanged.
+    """
+    if (isinstance(raw, dict) and "passives" in raw
+            and "art" in raw and "groups" in raw):
+        raw = raw["passives"]
+    out = {}
+    for num, entry in raw.items():
+        if not isinstance(entry, dict) or not entry.get("id"):
+            continue
+        pruned = {f: entry.get(f, "" if f == "ascendancy" else False)
+                  for f in PASSIVES_FIELDS}
+        if pruned["ascendancy"] is None:
+            pruned["ascendancy"] = ""
+        out[str(num)] = pruned
+    return out
+
 
 def load_passives_data(refresh=False):
     try:
@@ -123,12 +356,20 @@ def load_passives_data(refresh=False):
                      f"try --refresh-data")
         else:
             log("[i] Passive id table cache is stale, refreshing...")
-    log("[i] Downloading PassiveSkills id table from poe2-build-forge...")
+    log("[i] Downloading PassiveSkills id table from RePoE (repoe-fork/poe2)...")
     try:
-        urllib.request.urlretrieve(PASSIVES_URL, PASSIVES_FILE)
-        with open(PASSIVES_FILE) as fh:
-            return json.load(fh)
-    except (OSError, json.JSONDecodeError) as e:
+        tmp_path = PASSIVES_FILE + ".tmp"
+        urllib.request.urlretrieve(PASSIVES_URL, tmp_path)
+        with open(tmp_path) as fh:
+            data = prune_passives(json.load(fh))
+        if not data:
+            raise ValueError("empty passives table")
+        with open(PASSIVES_FILE, "w") as fh:
+            json.dump(data, fh, separators=(",", ":"))
+            fh.write("\n")
+        os.unlink(tmp_path)
+        return data
+    except (OSError, json.JSONDecodeError, ValueError) as e:
         fail(f"Could not download/parse passives table: {e}")
 
 
@@ -863,13 +1104,10 @@ def main():
     # ---- 2. shared data (tree, passives table, gems)
     tree_version = args.tree_version or newest_tree_version(args.pob_root)
     tree_path = os.path.join(args.pob_root, "TreeData", tree_version, "tree.json")
-    try:
-        with open(tree_path) as fh:
-            tree = json.load(fh)
-    except (OSError, json.JSONDecodeError) as e:
-        fail(f"Cannot read PoB tree {tree_path}: {e}")
+    tree, tree_src = load_tree_data(args.pob_root, tree_version)
     pnodes = {int(k): v for k, v in tree["nodes"].items()}
-    log(f"[i] PoB tree: {tree_version} ({len(pnodes)} nodes)")
+    src_note = "" if tree_src == "tree.json" else f", from {tree_src}"
+    log(f"[i] PoB tree: {tree_version} ({len(pnodes)} nodes{src_note})")
 
     passives = load_passives_data(refresh=args.refresh_data)
     id2skill = {}
