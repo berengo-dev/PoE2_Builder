@@ -4,8 +4,13 @@
 Rules covered (S2: same codebase works for the user on Linux and the friend
 on Windows):
 
-  1. windows_game_candidates(profile) -> Documents + OneDrive Documents
-     candidates for "My Games/Path of Exile 2", in that priority order.
+  1. windows_game_candidates(profile) -> game-dir candidates for
+     "My Games/Path of Exile 2" under every Documents folder the profile
+     may use: English and Spanish names ("Documents"/"Documentos"), local
+     and OneDrive (including "OneDrive - <org>" corporate), in priority
+     order. On Windows the real Documents location (registry User Shell
+     Folders) is consulted first; on this Linux host the registry is
+     absent and the filesystem fallbacks are what is tested.
   2. linux_game_dirs(steamapps_dirs) -> every compatdata Proton prefix game
      dir found under the given Steam libraries (fake tree in tmpdir).
   3. buildplanner_for(game_dir) -> "<game_dir>/BuildPlanner" (or None).
@@ -48,19 +53,31 @@ FAILURES = []
 def main():
     mod = load_module()
 
-    print("== windows_game_candidates (unit) ==")
-    cands = mod.windows_game_candidates(r"C:\Users\amigo")
+    print("== windows_game_candidates (unit, fake Windows profile) ==")
+    tmpw = tempfile.mkdtemp(prefix="poe2paths-win-")
 
     def norm(p):
         return p.replace("\\", "/")
 
-    check("two candidates", len(cands) == 2, str(cands))
-    check("Documents first",
-          norm(cands[0]) == "C:/Users/amigo/Documents/My Games/Path of Exile 2",
+    def mk_game(*parts):
+        p = os.path.join(tmpw, *parts, "My Games", "Path of Exile 2")
+        os.makedirs(p)
+        return p
+
+    docs = mk_game("Documents")
+    docs_es = mk_game("Documentos")
+    od_corp = mk_game("OneDrive - ACME", "Documentos")
+
+    cands = mod.windows_game_candidates(tmpw)
+    check("english local Documents found", docs in cands, str(cands))
+    check("spanish Documentos found", docs_es in cands, str(cands))
+    check("corporate OneDrive found", od_corp in cands, str(cands))
+    check("Documents ranks first", cands and cands[0] == docs, str(cands))
+    check("all end in My Games/Path of Exile 2",
+          all(norm(c).endswith("My Games/Path of Exile 2") for c in cands),
           str(cands))
-    check("OneDrive second",
-          norm(cands[1]) == "C:/Users/amigo/OneDrive/Documents/"
-                           "My Games/Path of Exile 2", str(cands))
+    check("empty profile yields no candidates",
+          mod.windows_game_candidates(os.path.join(tmpw, "nada")) == [])
 
     print("== linux_game_dirs (unit, fake compatdata tree) ==")
     tmp = tempfile.mkdtemp(prefix="poe2paths-test-")

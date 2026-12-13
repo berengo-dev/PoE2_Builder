@@ -379,18 +379,74 @@ WIN_GAME_EXES = ("pathofexilesteam.exe", "pathofexile_x64steam.exe",
                  "pathofexile.exe", "pathofexile_x64.exe")
 
 
+def windows_documents_dirs(user_profile):
+    """'Documents' folders a Windows profile may actually use, priority order.
+
+    The authoritative source is the registry (Known Folders: the shell
+    "Personal" value already reflects OneDrive redirection or a custom
+    drive). Registry misses fall back to pattern matching under the
+    profile: English and Spanish names, local and OneDrive (including
+    "OneDrive - <org>" corporate accounts). Non-Windows hosts (tests, the
+    user's Linux) have no winreg: only the fallbacks run.
+    """
+    out = _registry_documents()
+    patterns = [
+        "Documents", "Documentos",
+        "OneDrive", "OneDriveDocumentos",
+        os.path.join("OneDrive*", "Documents"),
+        os.path.join("OneDrive*", "Documentos"),
+    ]
+    for pat in patterns:
+        for d in sorted(glob.glob(os.path.join(user_profile, pat))):
+            if os.path.isdir(d) and d not in out:
+                out.append(d)
+    return out
+
+
+def _registry_documents():
+    """Known-Folders 'Personal' (real Documents) from the Windows
+    registry, in priority order; empty list on non-Windows hosts.
+
+    winreg only exists on Windows, so it is imported dynamically and the
+    whole function is a no-op elsewhere (the user's Linux host, the test
+    suite). "User Shell Folders" stores REG_EXPAND_SZ paths (%USERPROFILE%
+    style) and "Shell Folders" the already-expanded copy; both are read,
+    "User Shell Folders" first as the canonical source.
+    """
+    try:
+        import importlib
+        reg = importlib.import_module("winreg")
+    except ImportError:
+        return []
+    out = []
+    for subkey in ("User Shell Folders", "Shell Folders"):
+        try:
+            key = reg.OpenKey(
+                reg.HKEY_CURRENT_USER,
+                r"Software\Microsoft\Windows\CurrentVersion\Explorer\\"
+                + subkey)
+            with key:
+                val, _ = reg.QueryValueEx(key, "Personal")
+            path = os.path.expandvars(val)
+            if path and path not in out:
+                out.append(path)
+        except OSError:
+            pass
+    return out
+
+
 def windows_game_candidates(user_profile):
     """Candidate 'My Games/Path of Exile 2' folders for a Windows profile.
 
     The Windows client (Steam or standalone) writes BuildPlanner and the
-    config ini directly into the user's Documents; OneDrive can redirect
-    Documents, so both variants are tried, in priority order.
+    config ini directly into the user's Documents, but "Documents" itself
+    is not fixed: Windows in Spanish names it "Documentos", OneDrive
+    (personal or corporate) redirects it, and power users move it to
+    another drive. Every such Documents folder is tried, in the priority
+    order of windows_documents_dirs.
     """
     base = os.path.join("My Games", "Path of Exile 2")
-    return [
-        os.path.join(user_profile, "Documents", base),
-        os.path.join(user_profile, "OneDrive", "Documents", base),
-    ]
+    return [os.path.join(d, base) for d in windows_documents_dirs(user_profile)]
 
 
 def linux_game_dirs(steamapps_dirs):
