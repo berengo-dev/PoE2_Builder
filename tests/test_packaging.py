@@ -7,8 +7,12 @@ what is verified here locally is everything decidable without building:
 
   1. gui_launcher.py passes CLI args straight through to the tool (--help).
   2. gui_launcher.py with a real import does NOT import tkinter (lazy GUI).
-  3. gui_launcher.py with no args opens the GUI path (fails cleanly here
-     because Tk is missing on this host - proving the routing, not Tk).
+  3. gui_launcher.py with no args opens the GUI path. Tk may or may not
+     be installed on the host running the tests (it is on some), so the
+     check forces the no-Tk condition deterministically: a stub tkinter
+     that raises ImportError shadows the real one via PYTHONPATH, and the
+     launcher must then fail cleanly with a message naming Tkinter
+     (proving the routing, not Tk).
   4. poe2-import-build.spec exists and bundles the main script + tkinter
      hidden imports (windowed exe named PoE2BuildImporter).
   5. .github/workflows/build-windows.yml declares windows-latest,
@@ -21,6 +25,7 @@ Usage: python3 tests/test_packaging.py
 import os
 import subprocess
 import sys
+import tempfile
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 ROOT = os.path.join(HERE, "..")
@@ -61,9 +66,14 @@ def main():
     check("CLI route does not import tkinter",
           r.stdout.strip() == "False", r.stdout + r.stderr[-200:])
 
+    stub = tempfile.mkdtemp(prefix="tkstub")
+    with open(os.path.join(stub, "tkinter.py"), "w", encoding="utf-8") as fh:
+        fh.write("raise ImportError('stub: Tkinter disabled')\n")
+    env = dict(os.environ)
+    env["PYTHONPATH"] = stub + os.pathsep + env.get("PYTHONPATH", "")
     r = subprocess.run([sys.executable, LAUNCHER],
-                       capture_output=True, text=True)
-    check("no-args routes to the GUI (fails cleanly without Tk here)",
+                       capture_output=True, text=True, env=env)
+    check("no-args routes to the GUI (clean failure when Tk is unavailable)",
           r.returncode != 0 and "Tkinter" in r.stdout + r.stderr,
           f"rc={r.returncode} out={(r.stdout + r.stderr).strip()[-200:]}")
 
