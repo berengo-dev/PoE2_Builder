@@ -13,6 +13,7 @@
 # import statements (all of them, including function-local ones).
 
 import ast
+import os
 
 
 def _hidden_imports(script):
@@ -37,11 +38,19 @@ def _hidden_imports(script):
     return sorted(mods)
 
 
+# The exe embeds the CI commit stamp (build_info.json, written by
+# build-windows.yml) so it can notice newer builds; local builds without
+# it simply skip the check.
+datas = [("poe2-import-build.py", ".")]
+if os.path.exists("build_info.json"):
+    datas.append(("build_info.json", "."))
+
+
 a = Analysis(
     ["gui_launcher.py"],
     pathex=["."],
     binaries=[],
-    datas=[("poe2-import-build.py", ".")],
+    datas=datas,
     hiddenimports=_hidden_imports("poe2-import-build.py"),
     hookspath=[],
     runtime_hooks=[],

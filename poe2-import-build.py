@@ -1571,6 +1571,56 @@ def gui_log_header(now=None):
             f"{now.strftime('%Y-%m-%d %H:%M:%S')}")
 
 
+# ------------------------------------------------------ new-version notice
+
+# CI (build-windows.yml) writes build_info.json with the built commit; the
+# spec bundles it next to the main script. A GUI-only background check
+# compares it with the branch head; no auto-update, ever.
+REPO_HEAD_URL = ("https://api.github.com/repos/berengo-dev/PoE2_Builder/"
+                 "commits/feature%2Fpoe2-import-gui")
+
+
+def load_build_info(path):
+    """Embedded build stamp {commit, date}, or None when missing,
+    corrupted, not a dict, or without a commit string (dev builds)."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("commit"), str):
+        return None
+    return data
+
+
+def version_notice(local_commit, remote_commit):
+    """Notice text when the running build is older than the branch head;
+    None when equal, unknown or incomplete (silent, never an error)."""
+    if not local_commit or not remote_commit:
+        return None
+    if local_commit == remote_commit:
+        return None
+    return ("Version nueva disponible: tu build es anterior a la ultima "
+            "version del repo; pide a Beren el PoE2BuildImporter.exe "
+            "actualizado.")
+
+
+def fetch_remote_commit(url, timeout=4, opener=None):
+    """Head commit sha of the pinned repo branch via the GitHub API, or
+    None on any network/parse error (offline stays silent)."""
+    opener = opener or urllib.request.urlopen
+    try:
+        req = urllib.request.Request(
+            url, headers={"Accept": "application/vnd.github+json",
+                          "User-Agent": "PoE2BuildImporter-upcheck"})
+        with opener(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    sha = data.get("sha") if isinstance(data, dict) else None
+    return sha if isinstance(sha, str) and sha else None
+
+
 def gui_build_command(state):
     """Pure: GUI state dict -> CLI argv (program name excluded)."""
     argv = [str(p) for p in state.get("builds", [])]
@@ -1701,6 +1751,7 @@ class _GuiApp:
         else:
             self.log_line("[gui] juego no detectado; elige la carpeta "
                           "del juego con '...' si quieres copiar al juego")
+        threading.Thread(target=self._check_update, daemon=True).start()
 
     def _dir_row(self, parent, label, value):
         row = ttk.Frame(parent)
@@ -1813,6 +1864,18 @@ class _GuiApp:
         self._close_log_file()
         self._save_config(self.state())
         self.root.destroy()
+
+    def _check_update(self):
+        """Background only: notice when a newer exe exists (frozen
+        builds carry build_info.json; dev runs skip silently)."""
+        base = getattr(sys, "_MEIPASS", None) or SCRIPT_DIR
+        info = load_build_info(os.path.join(base, "build_info.json"))
+        if not info:
+            return
+        remote = fetch_remote_commit(REPO_HEAD_URL)
+        msg = version_notice(info.get("commit"), remote)
+        if msg:
+            self.root.after(0, lambda: self.log_line(f"[gui] {msg}"))
 
     def run_import(self):
         st = self.state()

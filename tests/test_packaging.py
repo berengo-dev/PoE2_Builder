@@ -87,6 +87,8 @@ def main():
           "tkinter" in spec and "tkinter.ttk" in spec)
     check("windowed exe", "console=False" in spec)
     check("exe named PoE2BuildImporter", "PoE2BuildImporter" in spec)
+    check("build_info bundled when present",
+          "build_info.json" in spec, "spec lacks build_info.json")
 
     print("== workflow ==")
     with open(WORKFLOW) as fh:
@@ -98,6 +100,8 @@ def main():
     check("uploads an artifact", "upload-artifact" in wf)
     check("artifact carries the exe",
           "PoE2BuildImporter" in wf and ".exe" in wf)
+    check("writes build_info.json stamp",
+          "build_info.json" in wf, "workflow lacks build_info.json")
 
     print()
     if FAILURES:

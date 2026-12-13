@@ -128,6 +128,12 @@ Notas honestas para la primera vez:
   de pasivas.
 - Si cambias la herramienta más adelante: empuja → Actions → descarga el
   nuevo artefacto. Mismo enlace siempre.
+- **Aviso de versión**: cada `.exe` lleva grabado el commit con el que fue
+  compilado; al abrir la GUI comprueba (en segundo plano, solo con red) si
+  la rama del repo tiene algo más nuevo y, en ese caso, muestra en el log
+  que existe una versión nueva y que debe pedirte el `.exe` actualizado.
+  Sin internet o en builds locales el aviso no aparece y todo funciona
+  igual. No hay auto-actualización.
 
 ## Requisitos y datos
 

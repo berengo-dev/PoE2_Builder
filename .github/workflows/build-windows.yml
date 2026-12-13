@@ -13,6 +13,15 @@ jobs:
     steps:
       # actions/checkout v7.0.1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Write build info stamp
+        # embedded into the exe so it can tell the user when a newer
+        # build exists (GitHub API check at GUI start; no auto-update)
+        shell: bash
+        env:
+          BUILD_SHA: ${{ github.sha }}
+        run: |
+          printf '{"commit": "%s", "date": "%s"}\n' \
+            "$BUILD_SHA" "$(git show -s --format=%cI HEAD)" > build_info.json
       # actions/setup-python v7.1.0
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
         with:
