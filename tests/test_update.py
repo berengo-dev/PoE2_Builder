@@ -120,7 +120,7 @@ def main():
     check("REPO_HEAD_URL pins repo + branch",
           mod.REPO_HEAD_URL ==
           "https://api.github.com/repos/berengo-dev/PoE2_Builder/"
-          "commits/feature%2Fpoe2-import-gui",
+          "commits/main",
           repr(getattr(mod, "REPO_HEAD_URL", None)))
 
     print()

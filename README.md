@@ -107,7 +107,7 @@ Un `.exe` de Windows no se puede compilar desde Linux; lo genera **GitHub
 Actions** en una máquina virtual Windows (repo privado, gratuito):
 
 1. Sube este repo a tu GitHub y empuja la rama (p. ej.
-   `git push -u origin feature/poe2-import-gui`).
+   `git push -u origin main`).
 2. En GitHub → **Actions** → **build-windows-exe** se dispara solo con el push
    (o usa *Run workflow*).
 3. En ~2-3 min la ejecución termina y publica el artefacto
@@ -130,7 +130,7 @@ Notas honestas para la primera vez:
   nuevo artefacto. Mismo enlace siempre.
 - **Aviso de versión**: cada `.exe` lleva grabado el commit con el que fue
   compilado; al abrir la GUI comprueba (en segundo plano, solo con red) si
-  la rama del repo tiene algo más nuevo y, en ese caso, muestra en el log
+  la rama `main` del repo tiene algo más nuevo y, en ese caso, muestra en el log
   que existe una versión nueva y que debe pedirte el `.exe` actualizado.
   Sin internet o en builds locales el aviso no aparece y todo funciona
   igual. No hay auto-actualización.

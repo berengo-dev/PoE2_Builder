@@ -1577,7 +1577,7 @@ def gui_log_header(now=None):
 # spec bundles it next to the main script. A GUI-only background check
 # compares it with the branch head; no auto-update, ever.
 REPO_HEAD_URL = ("https://api.github.com/repos/berengo-dev/PoE2_Builder/"
-                 "commits/feature%2Fpoe2-import-gui")
+                 "commits/main")
 
 
 def load_build_info(path):
